@@ -7,6 +7,180 @@
 
 ---
 
+## [1.7.12] — 2026-12-03
+
+### 新增：llm_pool `weighted` 加权随机策略
+
+第三种轮换策略（原来只有 `priority` / `roundrobin`）：
+
+```
+priority    — 按列表顺序，前面的挂了才用后面的
+roundrobin  — 依次轮换，均摊负载
+weighted    — 按健康分加权随机，分高的更可能被选中但不是绝对
+```
+
+**作用**：分散调用，避免总是同一个模型。
+
+```javascript
+if (STRATEGY === "weighted") {
+  order = scoped
+    .map((t) => ({ t, k: Math.pow(Math.max(1, t.score), 1) * Math.random() }))
+    .sort((a, b) => b.k - a.k)
+    .map((x) => x.t);
+}
+```
+
+---
+
+### 新增：健康分每日重置
+
+避免历史累积的低分永久压制某个模型。
+
+```javascript
+function localDayKey(d = new Date()) {
+  const p = (n) => String(n).padStart(2, "0");
+  return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate());
+}
+
+// loadHealth 时检测
+if (savedDay !== localDayKey()) {
+  console.error("[llm-pool] 健康分每日重置（上次=" + savedDay + " 今天=" + localDayKey() + "）");
+  return {};
+}
+```
+
+---
+
+### 新增：think 标签剥离
+
+部分模型会把思考过程塞进 `content`，必须剥掉再给上层。
+
+处理 5 种形态：
+
+| # | 形态 | 处理 |
+|---|---|---|
+| ① | 成对 `<think:xxx>…</think:xxx>` | 整个删除 |
+| ② | 未闭合开标签 | 从 `<think...>` 起到结尾全删 |
+| ③ | 有闭标签 | 只保留**最后一个**闭标签之后的正文 |
+| ④ | ChatML `<|assistant|>` | 标记之后的才是正文 |
+| ⑤ | 裸前缀 `think草，谁敲我脑袋` | 剥掉 `think` |
+
+---
+
+### 新增：人格规则复述检测
+
+模型有时会把人格指令当成回复输出，例如「骂回去 + 回绝，不拖泥带水。」
+
+判定条件（三个同时成立）：
+
+1. 很短（< 40 字）
+2. 含指令动词（`骂回去` / `直接开骂` / `明确回绝` …）
+3. 无口语痕迹（无括号、无问号、无「我/你/这/那」）
+
+**判定为失败 → 触发降级重试**。
+
+---
+
+### 新增：请求超时可配
+
+```javascript
+const REQUEST_TIMEOUT_MS = (() => {
+  const raw = Number(process.env.LLM_POOL_REQUEST_TIMEOUT_MS);
+  if (Number.isFinite(raw) && raw >= 5000 && raw <= 180000) return raw;
+  return 25000;    // 默认 25s
+})();
+```
+
+环境变量 `LLM_POOL_REQUEST_TIMEOUT_MS` 可调范围 5s ~ 180s。
+
+---
+
+### 新增：按耗时动态调分
+
+原来是固定 `+RECOVER_STEP`，现在按实际速度区分：
+
+| 耗时 | 加分 |
+|---|---|
+| ≤ 5s | **+8** |
+| ≤ 12s | +4 |
+| ≤ 20s | 0 |
+| ≤ 30s | −2 |
+| > 30s | **−6** |
+
+**作用**：拉大快慢差距，快模型更快浮上来。
+
+---
+
+### 调整：健康分参数默认值
+
+| 参数 | 旧值 | 新值 | 原因 |
+|---|---|---|---|
+| `SCORE_MIN` | 0 | **20** | 避免 0 分权重归零，永不选中 |
+| `RECOVER_STEP` | 5 | **2** | 配合动态调分 |
+| `TIMEOUT_PENALTY` | 25 | **8** | 超时不再一刀切重罚 |
+| `FAIL_PENALTY` | 12 | **5** | 同上 |
+| `INITIAL_SCORE` | 70 | **60** | 给快模型更多上升空间 |
+
+---
+
+### 新增：shim token 自动补全
+
+`provider_source` 没配 `key` 时，从插件配置读对应 shim 的 token。
+
+覆盖映射：
+
+```javascript
+const _map = {
+  workbuddy_shim: 'workbuddy',
+  trae_shim: 'trae',
+  vision_rotator: 'vision',
+  spy_src: 'qoder',
+};
+```
+
+---
+
+### 新增：model 字段路由
+
+```
+model = "llm-pool-auto"                        → 全部目标轮换（默认）
+model = "llm-pool-auto:intern"                 → 前缀过滤，只试 id 以 intern 开头的
+model = "llm-pool-auto:intern_source/Sage-A1.5" → 精确只走这一个
+model = "intern_ds_flash"                      → 精确匹配目标 id 也生效
+```
+
+---
+
+### 新增：额度不足识别
+
+`content` 为空但 `finish_reason=length` 且有 reasoning → 判定为「额度不足」而非「模型故障」，让上层换更大的重试。
+
+---
+
+### 新增：请求日志落盘
+
+每次调用记录：耗时、prompt/completion token 数、模型名、目标 id。
+
+---
+
+### 文档：源码与部署版差异同步
+
+源码目录被移到归档位置后，两边各自独立演进。本次把 11-23 ~ 12-02 期间只落在部署版的改动同步回源码。
+
+**同时**：`AGENTS.md` 源码版有更严格的 §1 规则（「不准擅自重启」），已同步到部署版。
+
+---
+
+### 脱敏
+
+推送前扫描并处理：
+
+- `shims/.vault/` 凭据文件已被 `.gitignore` 忽略，不进仓库
+- `SKILL.md` 本机路径替换为占位符（`<源码目录>` / `<AstrBot>` / `<dsh-home>` / `<用户>`）
+- 真实用户名已脱敏
+
+---
+
 ## [1.7.11] — 2026-11-21
 
 ### 新增：llm_pool 支持 Anthropic Messages 协议
@@ -30,7 +204,7 @@
 |---|---|---|---|
 | `Sage-A1.5` | 6295 ms | **879 ms** | ✅ |
 | `Sage-S2.1-Flash` | 3166 ms | 约 1600 ms | ✅ |
-| `intern-s2` | 3738 ms | 16093 ms | ❌ 更慢 4 倍 |
+| `intern-s2` | 3738 ms | 16093 ms | ❌ 更慢 4 倍 ⚠️ **此结论已作废**，见下方更正 |
 | `intern_ds_flash` | 429 TPM | 429 TPM | ❌ 协议无关 |
 | `Sage-A1.5-Taiyi` | 不支持 tools | 不支持 tools | ❌ 都不行 |
 
@@ -91,6 +265,23 @@ intern_source/Sage-A1.5=anthropic,intern_source/Sage-S2.1-Flash=anthropic
 ```
 
 `max_tokens` 默认值也从 4096 提到 **8192**。
+
+#### 更正（2026-11-21 21:10）：`intern-s2` 的结论
+
+上表 `intern-s2` 一行是**不带 tools** 的测法，结论是反的。
+
+**带 tools 补测：**
+
+| `intern-s2` | OpenAI Chat | Anthropic |
+|---|---|---|
+| **带 tools** | 2331 ms | **1607 ms** ✅ |
+| 不带 tools | 20s+ | 20s+ |
+
+不带 tools 时两种协议都要 20s+，带 tools 反而降到 1.6~2.3s。
+
+群聊场景 AstrBot 一定带 tools，所以 `intern-s2=anthropic` 是正确配置。
+
+**教训：测协议优劣必须带 tools 测，否则结论可能完全相反。**
 
 #### 实测验证
 

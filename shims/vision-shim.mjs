@@ -313,6 +313,33 @@ const TARGET_IDS =
     ? TARGETS_ENV.split(",").map((s) => s.trim()).filter(Boolean)
     : DEFAULT_TARGET_IDS;
 
+// ── 协议选择（2026-11-21 新增）───────────────────────────────
+//
+// 默认全部走 OpenAI Chat。部分模型在 Anthropic Messages 协议下明显更快
+// （实测 Sage-S2.1-Flash 识图 13.2s → 5.6s）。
+//
+// 环境变量格式：id=proto,id=proto
+//   VISION_PROTO="intern_source/Sage-S2.1-Flash=anthropic"
+//
+// 不设时行为与旧版完全一致（全部走 openai）。
+const PROTO_ENV = process.env.VISION_PROTO ?? "";
+const TARGET_PROTO = Object.fromEntries(
+  PROTO_ENV.split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((s) => {
+      const i = s.indexOf("=");
+      return i > 0 ? [s.slice(0, i).trim(), s.slice(i + 1).trim().toLowerCase()] : null;
+    })
+    .filter(Boolean),
+);
+
+/** 取某目标该用的协议。 */
+function protoOf(id) {
+  const v = TARGET_PROTO[id];
+  return v === "anthropic" ? "anthropic" : "openai";
+}
+
 // ── 自动调节（health score）─────────────────────────────────
 //
 // 每个目标维护一个健康分（0~100），每次调用后调整：
@@ -395,6 +422,7 @@ function loadTargets() {
       base: String(s.api_base).replace(/\/$/, ""),
       model: p.model ?? id,
       key: keys[0] ?? "",
+      proto: protoOf(id),
       cooldownUntil: 0,
       okCount: 0,
       failCount: 0,
@@ -509,14 +537,112 @@ function usable(payload) {
 }
 
 /** 依次尝试：从游标开始，跳过冷却中的，失败换下一个 */
-async function tryOne(t, bodyObj, signal) {
-  const upstream = await fetch(t.base + "/chat/completions", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: "Bearer " + t.key,
+// ── Anthropic 协议转换（2026-11-21 新增）─────────────────────
+//
+// 识图场景的特殊点：消息里带 image_url（data:image/...;base64,xxx），
+// 要转成 Anthropic 的 { type: "image", source: { type: "base64", media_type, data } }。
+
+/** 解析 data URL，拆出 media_type 和 base64 内容。 */
+function parseDataUrl(url) {
+  if (typeof url !== "string") return null;
+  const m = /^data:([^;,]+);base64,(.+)$/s.exec(url);
+  if (!m) return null;
+  return { mediaType: m[1], data: m[2], };
+}
+
+/** OpenAI 的 content 数组 → Anthropic 的 content blocks。 */
+function toAnthropicParts(content) {
+  if (typeof content === "string") return [{ type: "text", text: content }];
+  if (!Array.isArray(content)) return [];
+  const out = [];
+  for (const part of content) {
+    if (!part || typeof part !== "object") continue;
+    if (part.type === "text") {
+      out.push({ type: "text", text: part.text ?? "" });
+    } else if (part.type === "image_url") {
+      const parsed = parseDataUrl(part.image_url?.url);
+      if (parsed) {
+        out.push({
+          type: "image",
+          source: { type: "base64", media_type: parsed.mediaType, data: parsed.data },
+        });
+      }
+    }
+  }
+  return out;
+}
+
+/** OpenAI 请求体 → Anthropic 请求体。 */
+function toAnthropicRequest(bodyObj, model) {
+  let system = "";
+  const messages = [];
+  for (const m of bodyObj.messages ?? []) {
+    if (!m || typeof m !== "object") continue;
+    if (m.role === "system") {
+      system += (system ? "\n\n" : "") + (typeof m.content === "string" ? m.content : "");
+      continue;
+    }
+    const parts = toAnthropicParts(m.content);
+    if (parts.length === 0) continue;
+    messages.push({ role: m.role === "assistant" ? "assistant" : "user", content: parts });
+  }
+  // Anthropic 要求首条是 user
+  while (messages.length && messages[0].role !== "user") messages.shift();
+  const body = {
+    model,
+    max_tokens: bodyObj.max_tokens || bodyObj.max_completion_tokens || 8192,
+    messages,
+  };
+  if (system) body.system = system;
+  if (bodyObj.temperature != null) body.temperature = bodyObj.temperature;
+  if (bodyObj.top_p != null) body.top_p = bodyObj.top_p;
+  return body;
+}
+
+/** Anthropic 响应 → OpenAI 响应。 */
+function fromAnthropicResponse(anth, requestedModel) {
+  const blocks = Array.isArray(anth?.content) ? anth.content : [];
+  let text = "";
+  for (const b of blocks) {
+    if (b.type === "thinking") continue;   // 丢弃思考过程
+    if (b.type === "text") text += b.text ?? "";
+  }
+  let finish = "stop";
+  if (anth?.stop_reason === "max_tokens") finish = "length";
+  return {
+    id: anth?.id ?? "",
+    object: "chat.completion",
+    created: Math.floor(Date.now() / 1000),
+    model: requestedModel,
+    choices: [{ index: 0, message: { role: "assistant", content: text }, finish_reason: finish }],
+    usage: {
+      prompt_tokens: anth?.usage?.input_tokens ?? 0,
+      completion_tokens: anth?.usage?.output_tokens ?? 0,
+      total_tokens: (anth?.usage?.input_tokens ?? 0) + (anth?.usage?.output_tokens ?? 0),
     },
-    body: JSON.stringify({ ...bodyObj, model: t.model }),
+  };
+}
+
+async function tryOne(t, bodyObj, signal) {
+  const useAnth = t.proto === "anthropic";
+  const url = t.base + (useAnth ? "/messages" : "/chat/completions");
+
+  const headers = { "Content-Type": "application/json" };
+  let body;
+  if (useAnth) {
+    body = toAnthropicRequest(bodyObj, t.model);
+    headers["x-api-key"] = t.key;
+    headers["anthropic-version"] = "2023-06-01";
+    headers.Authorization = "Bearer " + t.key;   // 兼容：某些网关只认这个
+  } else {
+    body = { ...bodyObj, model: t.model };
+    headers.Authorization = "Bearer " + t.key;
+  }
+
+  const upstream = await fetch(url, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(body),
     signal,
   });
 
@@ -527,11 +653,45 @@ async function tryOne(t, bodyObj, signal) {
 
   const text = await upstream.text();
   let payload;
-  try {
-    payload = JSON.parse(text);
-  } catch {
-    return { ok: false, rateLimited: false, status: 200, detail: "bad json: " + text.slice(0, 200) };
+  // 🆕 2026-11-21：上游限流/审核时可能返回 SSE（data: {...}），先试 SSE 再试 JSON
+  const _sseText = (() => {
+    if (text.indexOf("data:") < 0) return null;
+    for (const line of text.split(/\r?\n/)) {
+      const s = line.trim();
+      if (!s.startsWith("data:")) continue;
+      const json = s.slice(5).trim();
+      if (!json || json === "[DONE]") continue;
+      return json;
+    }
+    return null;
+  })();
+
+  if (_sseText) {
+    try {
+      payload = JSON.parse(_sseText);
+      if (payload && payload.error) {
+        const msg = String(payload.error.message || "");
+        const code = String(payload.error.code || payload.error.type || "");
+        const isContentCheck = /content_check|sensitive/i.test(code + msg);
+        console.error("[vision-shim][SSE-ERROR] " + t.id + " " + code + ": " + msg.slice(0, 100));
+        return {
+          ok: false, rateLimited: false, contentRejected: isContentCheck, status: 200,
+          detail: (isContentCheck ? "content check rejected: " : "sse error: ") + msg.slice(0, 150),
+        };
+      }
+    } catch {
+      payload = undefined;
+    }
   }
+
+  if (payload === undefined) {
+    try {
+      payload = JSON.parse(text);
+    } catch {
+      return { ok: false, rateLimited: false, status: 200, detail: "bad json: " + text.slice(0, 200) };
+    }
+  }
+  if (useAnth) payload = fromAnthropicResponse(payload, t.model);
   if (!usable(payload)) {
     return { ok: false, rateLimited: false, status: 200, detail: "empty content" };
   }
@@ -705,6 +865,17 @@ async function handleChat(req, res) {
 
     if (isTimeout) t.timeoutStreak += 1;
     else t.timeoutStreak = 0;
+
+    // 🆕 2026-11-21：内容审核拒绝不怪模型（换模型一样被拒），不扣分不冷却
+    const _isContentRejected =
+      r.contentRejected === true ||
+      /content check rejected|content_check_rejected|sensitive content/i.test(detail);
+
+    if (_isContentRejected) {
+      failures.push(t.id + " content_check_rejected");
+      console.error("[vision-shim] " + t.id + " 内容审核拒绝（不扣分）: " + detail.slice(0, 100));
+      continue;
+    }
 
     t.cooldownUntil = Date.now() + (r.rateLimited ? COOLDOWN_RATE_LIMIT : COOLDOWN_OTHER);
 
@@ -964,3 +1135,4 @@ process.on("beforeExit", (code) => {
  *
  * MIT License — 同项目根目录 LICENSE。
  */
+

@@ -4,9 +4,25 @@
 
 ---
 
-## ⛔ 1. 不准关闭 AstrBot 进程
+## ⛔ 1. 不准关闭 AstrBot 进程，也不准擅自重启
 
-**用户明确要求：「以后你不准关闭 astrbot」。**
+**用户明确要求（2026-11-22 追加）：「重启都得先问过我」。**
+
+**2026-11-22 违规记录：改完 `context_manager.py` 后自己重启了 AstrBot，没问用户。**
+**用户当晚明确纠正：「重启都得先问过我」。**
+
+### 重启 = 关闭 + 启动，同样禁止
+
+「重启」不是擦边球。只要进程会中断，就必须先问。
+
+| 动作 | 能否自己做 |
+|---|---|
+| **关闭 AstrBot** | ❌ 不行 |
+| **重启 AstrBot** | ❌ **不行（要问）** |
+| **start-astrbot.cmd / 启动-AstrBot.bat** | ❌ 不行 |
+| **taskkill 掉 python main.py** | ❌ 不行 |
+| **计划任务方式启动** | ❌ 不行 |
+| **用户说「重启一下」** | ✅ 可以 |
 
 ⚠️ 注意区分：
 - **用户自己关 AstrBot 完全没问题**，那是他的自由，不要劝阻
@@ -201,6 +217,106 @@ D:\9\astrbot-shim-connector-docs\AstrBot代码改动记录.md
 
 `需求-*.md` 是给自己人看的，**可以写本机路径、模型名、端口、实测数据**，
 方便直接照着做。只对准备外发的文档做脱敏。
+
+---
+
+## ⛔ 7. 改轮换顺序必须用 API，不要直接改文件
+
+**踩过的坑（2026-11-21）：改了 `cmd_config.json` 的 `fallback_provider_ids` 三次，全被覆盖回去。**
+
+### 为什么直接改文件没用
+
+```
+AstrBot 启动 → 加载 cmd_config.json 到内存（旧值）
+  ↓
+你改磁盘 → 磁盘是新的，内存还是旧的
+  ↓
+插件启动 shim → _do_start → _register_provider
+  ↓
+pm.create_provider(cfg)
+  ↓
+config.save_config()          ← provider/manager.py L1056
+  ↓
+把【整个内存态】写回磁盘 → 你改的没了
+```
+
+**`create_provider` 本意只是「注册 provider」，但它内部会 `save_config()` 把整个配置对象落盘，
+连带把内存里的旧 `fallback_provider_ids` 也写回去。**
+
+### 正确做法
+
+**用 `rotation-save` 接口，它会同步内存态 + 落盘 + 重启 shim：**
+
+```powershell
+# 需要 dashboard JWT
+POST http://127.0.0.1:6185/api/plug/astrbot_plugin_shim_connector/rotation-save
+Content-Type: application/json
+Authorization: Bearer <JWT>
+
+{
+  "name": "llm_pool",
+  "priority": ["intern_ds_flash", "intern_source/intern-s2", "..."],
+  "strategy": "priority"
+}
+```
+
+**返回里看这两个字段：**
+
+```json
+{ "mainSynced": true, "restarted": true }
+```
+
+| 字段 | 含义 |
+|---|---|
+| `mainSynced` | 是否同步了内存态 + 落盘（必须是 true）|
+| `restarted` | 是否重启了 shim（必须是 true）|
+
+### 它内部做什么
+
+```python
+# main.py _api_rotation_save
+section["priority"] = cleaned          # 写插件配置
+conf_path.write_text(...)              # 落盘插件配置
+main_synced = self._write_main_chain_fallback(cleaned)   # ← 关键：同步内存态
+await self._do_stop(name)              # 停 shim
+await self._do_start(name)             # 起 shim
+```
+
+`_write_main_chain_fallback` 的实现（L1595）：
+
+```python
+def _write_main_chain_fallback(self, ids: list[str]) -> bool:
+    """必须改 default_conf 内存对象再 save_config()，
+    直接写文件会被 AstrBot 内存态覆盖回去。"""
+    conf = self.context.astrbot_config_mgr.default_conf
+    model = conf.setdefault("agent_runner", {}).setdefault("config", {}).setdefault("model", {})
+model["fallback_provider_ids"] = list(ids)
+    conf.save_config()                 # ← 内存态落盘
+```
+
+### 只改插件配置不行
+
+**`llm_pool` 的目标顺序有两个来源，代码是：**
+
+```python
+order = self._main_chain_fallback() or self._pool_priority()
+#            ↑ 优先用主链 fallback，插件配置只作备选
+```
+
+**所以只改插件配置的 `llm_pool.priority` 不会生效，必须让 `fallback_provider_ids` 也一致。**
+
+### 验证方法
+
+**改完后看 shim 启动日志里的目标列表：**
+
+```
+[llm-pool] 策略=priority  目标 6 个（按优先级）:
+  1. intern_ds_flash
+  2. intern_source/intern-s2
+  ...
+```
+
+**如果不是你设的顺序，说明内存态没同步，重来。**
 
 ---
 

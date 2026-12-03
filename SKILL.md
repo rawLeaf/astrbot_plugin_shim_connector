@@ -9,7 +9,7 @@ description: 白嫖机器人：把已付费的 WorkBuddy / Trae / Qoder 订阅�
 连同视觉轮换层和 LLM 池，通过 loopback shim 变成 AstrBot 可用的模型源。
 
 **仓库**：https://github.com/rawLeaf/astrbot_plugin_shim_connector
-**当前版本**：v1.7.11（2026-11-21）
+**当前版本**：v1.7.12（2026-12-03）
 
 ---
 
@@ -222,7 +222,7 @@ AstrBot → provider(<source_id>/<model>)
 
 | 位置 | 有效期 | issuer | 实测 |
 |---|---|---|---|
-| `D:\dev\dsh-home\workbuddy-vault\cn` | **12-10** | `www.codebuddy.cn` | ✅ **能用** |
+| `<dsh-home>\workbuddy-vault\cn` | **12-10** | `www.codebuddy.cn` | ✅ **能用** |
 | `C:\Users\<用户>\.dsh\workbuddy-vault\cn` | 11-12 | `copilot.tencent.com` | ❌ 401 |
 | 插件自己的 `.vault\cn` | 11-12 | `copilot.tencent.com` | ❌ 401 |
 
@@ -407,25 +407,35 @@ qoder-vault       leafbr\leafbr:(F)
 
 ## 改模型顺序（其它对话看这里）
 
-**只想调整机器人用模型的先后顺序时，改这一份文件：**
+**顺序存在哪：**
 
 ```
 <AstrBot data>/cmd_config.json
   → agent_runner.config.model.fallback_provider_ids[]
 ```
 
-数组从上到下 = 优先顺序。改完刷新「轮换层」页面即可看到（插件读磁盘，不用重启）。
+数组从上到下 = 优先顺序（llm_pool 跟它走；vision 不跟，见下表）。
 
-### 两个轮换层，各管各的
+### ⚠️ 不要直接改这个文件（2026-11-21 踩过三次）
 
-| 切换项 | 用途 | 顺序来自 | 改主链会影响它吗 |
-|---|---|---|---|
-| **通用 LLM 池 llm_pool** | 文本对话 | 上面那份 `fallback_provider_ids` | ✅ 会 |
-| **视觉轮换 vision** | 图片理解 | 插件自己的 `vision.priority` | ❌ 不会 |
+直接改 `cmd_config.json` **会被覆盖回去**：
 
-**不要把两边当成同一份。** 之前出过 bug：把两个都绑到主链，结果 vision 的图片顺序也被文本 fallback 带跑了。
+```
+AstrBot 启动时把 cmd_config.json 读进内存（旧值）
+  ↓
+你改了磁盘 → 磁盘是新的，内存还是旧的
+  ↓
+插件启动 / 重启任意 shim → 注册 provider → pm.create_provider()
+  ↓
+create_provider 内部 config.save_config()
+  ↓
+把【整个内存态】写回磁盘 → 你改的没了
+```
 
-### 页面里改
+只改插件配置里的 `llm_pool.priority` 也**不生效**：
+代码是 `order = self._main_chain_fallback() or self._pool_priority()`，主链优先，插件配置只作备选。
+
+### 正确做法一：页面里改（推荐）
 
 「扩展功能 → 本机模型接入 → 轮换层」：
 
@@ -433,16 +443,53 @@ qoder-vault       leafbr\leafbr:(F)
 - ↑↓ 调顺序 → 点「保存并重启」
 - 只有 **llm_pool** 的保存会同步写回主链；**vision 不会动主链**
 
+### 正确做法二：调 `rotation-save` 接口
+
+```
+POST http://127.0.0.1:6185/api/v1/plugins/extensions/astrbot_plugin_shim_connector/rotation-save
+Authorization: Bearer <WebUI token>
+Content-Type: application/json
+
+{ "name": "llm_pool", "priority": ["<provider_id_1>", "<provider_id_2>"], "strategy": "priority" }
+```
+
+它会：写插件配置 → **改内存里的 `default_conf` 再 `save_config()`**（`_write_main_chain_fallback`）→ 重启该 shim。
+
+返回里 **`mainSynced` 和 `restarted` 都必须是 `true`**。
+
+### 怎么确认生效
+
+看 shim 启动日志里的目标列表：
+
+```
+[llm-pool] 策略=priority  目标 N 个（按优先级）:
+  1. <provider_id_1>
+  2. <provider_id_2>
+```
+
+不是你设的顺序，说明内存态没同步，重来。
+
+### 两个轮换层，各管各的
+
+| 切换项 | 用途 | 顺序来自 | 改主链会影响它吗 |
+|---|---|---|---|
+| **通用 LLM 池 llm_pool** | 文本对话 | 主链 `fallback_provider_ids` | ✅ 会 |
+| **视觉轮换 vision** | 图片理解 | 插件自己的 `vision.priority` | ❌ 不会 |
+
+**不要把两边当成同一份。** 之前出过 bug：把两个都绑到主链，结果 vision 的图片顺序也被文本 fallback 带跑了。
+
 ### 常见疑问
 
 | 问 | 答 |
 |---|---|
-| 我在别的程序改了顺序，页面没变 | 确认改的是 `cmd_config.json` 的 `fallback_provider_ids`，不是插件的 `vision.priority` |
+| 我直接改了 `cmd_config.json`，过一会儿又变回去了 | 被 `create_provider` 的 `save_config()` 用内存旧值覆盖了。改用页面「保存并重启」或 `rotation-save` |
+| 我只改了插件配置的 `llm_pool.priority`，顺序没变 | llm_pool 优先读主链，插件配置只作备选。同上，用页面或 `rotation-save` |
 | 页面显示「未在运行」 | AstrBot 重载后 shim 串行启动，等 20 秒，或看门狗 30 秒自愈 |
 | 某行标「shim 未加载」 | 主链里写了不存在的 provider（如 `hy4-preview`），不影响其它行，可删可不删 |
-| 改完要重启 AstrBot 吗 | 改文件不用；改插件 Python 代码才要（模块有缓存） |
+| 改完要重启 AstrBot 吗 | 不用：「保存并重启」/ `rotation-save` 只重启对应 shim。改插件 Python 代码才要重启 AstrBot（模块有缓存），**且要先问用户** |
 
 ---
+
 ## 排查：按四层走
 
 机器人不说话，一定是这四层之一断了。**从下往上查，不要跳**。
@@ -601,7 +648,7 @@ const isGlobal = domain.includes("workbuddy.ai");   // 含 .ai = global，否则
 先确认你用的是哪一份凭据。同一个账号可能散落在多个 vault：
 
 ```
-D:\dev\dsh-home\workbuddy-vault\cn\        ← dsh-connect-workbuddy 的（会累积历史）
+<dsh-home>\workbuddy-vault\cn\        ← dsh-connect-workbuddy 的（会累积历史）
 C:\Users\<用户>\.dsh\workbuddy-vault\cn\   ← 旧的 dsh 位置（可能是过期副本）
 <插件目录>\shims\.vault\cn\                 ← 插件自己的
 %LOCALAPPDATA%\CodeBuddyExtension\...\auth\ ← 桌面端（只存当前登录）
@@ -869,14 +916,14 @@ SKILL.md                **当前版本**：vX.Y.Z
 ## 其它对话最小交接
 
 **精简版 skill（其它对话自动加载）物理存放在 D 盘**：
-`D:\dev\dsh-home\skills\astrbot-shim-connector\SKILL.md`，
-`C:\Users\31165\.agents\skills\astrbot-shim-connector` 是指向它的目录联接（junction）。
+`<dsh-home>\skills\astrbot-shim-connector\SKILL.md`，
+`C:\Users\<用户>\.agents\skills\astrbot-shim-connector` 是指向它的目录联接（junction）。
 改 skill 直接改 D 盘那份。
 
 改这个插件前只要知道三件事：
 
-1. **源码**在 `D:\9\new\astrbot_plugin_shim_connector\`，
-   **AstrBot 实际跑的**是 `D:\4game\ai\robot\core\data\plugins\astrbot_plugin_shim_connector\`。
+1. **源码**在 `<源码目录>\`，
+   **AstrBot 实际跑的**是 `<AstrBot>\data\plugins\astrbot_plugin_shim_connector\`。
    改完源码要同步过去；改 `main.py` 还要重启 AstrBot（Python 模块有缓存），
    改 `pages/*` 刷新页面即可。
 2. **没明确说「推送 / 上传 / 提交 github」就不 push**；说「不要更新版本」就不动版本号。

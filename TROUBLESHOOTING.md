@@ -3,6 +3,9 @@
 > 面向排查。用户报问题 → 按本文从上往下走。
 >
 > 插件仓库：https://github.com/rawLeaf/astrbot_plugin_shim_connector
+>
+> **适用版本**：v1.7.11（2026-11-21），并包含 11-21～11-22 已部署但尚未发版的 shim 改动。
+> **最后更新**：2026-11-23
 
 ---
 
@@ -24,6 +27,8 @@ AstrBot → provider(<source_id>/<model>) → http://127.0.0.1:<port>/v1 → shi
 | ④ shim 能回话吗 | `curl` 直接打 shim | 返回 JSON 内容 |
 
 **哪一层先断，就修哪一层。** 不要跳着查。
+
+> 想快速看全貌：插件页面「扩展功能 → 本机模型接入」顶部有「检测 Node」「启动全部」按钮；也可以调 Web API `status`（见第 12 节）。
 
 ---
 
@@ -244,6 +249,40 @@ netstat -ano | findstr :8788
 tasklist /FI "PID eq <PID>"
 ```
 
+**2.5 shim 反复重启 / 日志里刷屏「已启动」**
+
+v1.7.0 引入看门狗（约 30 秒巡检一次，发现没在跑的 shim 就拉起）。早期版本会误判，导致每 30 秒把所有 shim 重建一遍。
+
+| 版本 | 修了什么 |
+|---|---|
+| 1.7.1 | 判据改成「进程句柄 → 状态文件里的 PID → 端口」三重，端口探测超时 0.5s → 3s（Windows 本机握手要 0.6～1.0s） |
+| 1.7.4 | 新增 90 秒启动宽限期（`WATCHDOG_SPAWN_GRACE_SEC`），vision / llm_pool 启动慢也不会被重复拉起 |
+
+- 现在还刷屏，说明跑的是旧版，先看 `metadata.yaml` 的 `version`。
+- vision / llm_pool 启动时要拉名册、探测上游，**十几秒后才监听端口**。页面短暂显示「未在运行」是正常的，等 20 秒左右。
+
+**2.6 stop 了但进程还在 / 端口还被占**
+
+- 实测出现过 `stop` 报成功、进程却还活着的情况。用 2.4 找到 PID 后强杀，确认端口释放再 start：
+
+```powershell
+taskkill /PID <PID> /T /F
+```
+
+- 插件重载后，正在运行的 shim 走「复用」分支，插件手里没有进程句柄，`stop` 会报「不是由插件启动的」。这是既有行为：先物理杀掉，再让插件 `start`，之后 `stop` 才正常。
+
+**2.7 shim 退出日志怎么读**
+
+| 日志 | 含义 |
+|---|---|
+| `[INFO] xxx 已停止 (code=N)` | 主动停止（enable=false / 手动 stop / 换端口 / 重载），正常（11-22 起才分级，之前一律报 ERRO） |
+| `[INFO] xxx 已退出 (code=0)` | 自己正常结束，比如父进程退出后跟随退出 |
+| `[ERRO] xxx 意外退出 (code=N)` + 日志尾部 | 崩溃或被外部杀掉，要查 |
+| shim 日志里 `父进程 xxx 已退出，shim 随之退出` | AstrBot 关了，shim 10 秒内跟着退（v1.7.3 起），不留孤儿进程 |
+| 退出码 `3` | 端口被占（`EADDRINUSE`） |
+| 退出码 `4` | 其他监听错误（`EACCES` / `EADDRNOTAVAIL`） |
+| 退出码 `4294967295` | 进程被强杀（`0xFFFFFFFF`） |
+
 ---
 
 ## 3. 第三层：provider 没注册
@@ -260,6 +299,9 @@ shim 在跑（`/shim` 显示 `[运行]`），但 AstrBot 模型列表里没有 `
 | `auto_register` 被关 | 看配置 | 打开并重启 |
 | provider 已存在同名 | 面板搜 `shim_` | 正常，不用管 |
 | 注册时抛异常 | 日志搜 `注册 shim_` | 看具体错误 |
+
+> - v1.7.10 起，插件加载 15 秒后会自动补偿一次，把「配置启用但没在跑」的 shim 拉起并注册 provider，之后由看门狗兜底。**刚装完插件先等一会儿再查。**
+> - provider id 格式是 `<source_id>/<model>`，例如 `trae_shim/DeepSeek-V4-Flash-Official`。面板里搜 `_shim/` 比搜 `shim_` 准（`shim_` 是 v1.0.0 的旧格式）。
 
 ### 3.1 手动确认 shim 返回了什么
 
@@ -343,6 +385,47 @@ Invoke-RestMethod -Uri "http://127.0.0.1:8788/v1/chat/completions" -Method Post 
 | Trae | 极少见 | |
 
 如果确实挂住，先看 shim 日志第一帧内容。
+
+---
+
+## 4.4 报 `bad json` / `content check rejected`（内容审核）
+
+### 症状
+
+llm_pool / vision 日志里一串 `bad json`，或群里出现 `all llm targets failed`，**失败耗时集中在 3.3～3.5 秒**，几个模型的健康分被一起扣光。
+
+### 根因
+
+上游内容审核拒绝时返回的是 **SSE 格式**：
+
+```
+event: error
+data: {"type":"error","error":{"type":"content_check_error","message":"The request contains sensitive content. ..."}}
+```
+
+旧版 shim 按 JSON 解析，于是误报成 `bad json`。**之前所有的 `bad json`，真实原因基本都是内容审核。**
+
+### 现在的处理（11-22 起，未发版）
+
+| 改动 | 效果 |
+|---|---|
+| 先按 SSE 解析再按 JSON | 日志出现 `[llm-pool][SSE-ERROR]` / `[vision-shim][SSE-ERROR]`，detail 是 `content check rejected: ...` |
+| 内容审核**不扣分、不冷却** | 换模型也是同一套审核，扣分只会把整个池扣光 |
+| 请求先净化 | 删掉不可见控制字符（U+1160–11FF、U+200B–200F、U+202A–202E、U+2060–2064、U+2066–2069、BOM），再删 QQ 卡片里的 `[](...)`、`mqqapi://` 链接、markdown 图片（改成 `[图片]`） |
+| 被拒请求落盘 | 完整输入写进 `shims/.rejected-requests.jsonl`，一行一条 |
+
+### 常见触发源
+
+| 来源 | 特征 |
+|---|---|
+| QQ「花名」 | 昵称里夹着韩文填充符、方向控制符等不可见字符 |
+| 群欢迎卡片 | `mqqapi://` 协议链接 + URL 编码的 JSON / 斜杠命令。**会留在历史里，之后几十次请求都被拒** |
+
+### 排查
+
+1. 看 `.rejected-requests.jsonl` 最后几条，逐字符找可疑内容
+2. 如果是新类型，补进 `llm-pool-shim.mjs` / `vision-shim.mjs` 的净化正则
+3. 改完 `/shim restart llm_pool`（或 vision）
 
 ---
 
@@ -493,22 +576,50 @@ curl -H "Authorization: Bearer sk-llm-pool-local" http://127.0.0.1:8792/healthz
 - 排队类错误（`isQueued`）多发于高峰期，和账号关系不大
 
 
+### 补充：v1.7.9 之后新增的几种情况
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| 识图返回一句「我无法描述这张图」 | 上游拒答（HTTP 200 + 正常结构） | v1.7.9 起自动识别为失败：扣 12 分、冷却 30s、换下一个 |
+| 第一个目标卡满，后面全部 `AbortError` 秒失败 | 旧版单目标固定 120s 超时 | v1.7.9 起按剩余预算分配（默认总预算 100s），11-20 起单目标下限 15s；可调 `VISION_CALLER_BUDGET_MS` / `VISION_TARGET_MIN_MS` / `VISION_TARGET_MAX_MS` |
+| `thinking only (max_tokens too small)` | 推理模型的思考过程吃光了 `max_tokens` | 别把 `max_tokens` 设小；Anthropic 分支默认 8192 |
+| 识图全部返回空 | `max_tokens` 太小（实测 800 时全空） | 至少 8192 |
+| `inline image exceed...` / `inline image de...` | 图太大 / 太小 | 测试用 200KB～1.5MB 的图 |
+| 启动日志 `跳过（provider 不存在）` | priority 里写了不存在的 provider | 删掉，或先把 provider 补上 |
+| `bad json` / `content check rejected` | 内容审核 | 见 4.4 |
+
+---
+
+## 4.6 Anthropic 协议（`proto_map`）
+
+- llm_pool（v1.7.11）和 vision（11-21，未发版）都支持**逐目标**切到 Anthropic Messages 协议。配置项「协议（逐目标）」`proto_map`，格式 `完整 provider id=anthropic`，逗号分隔；留空全部走 OpenAI。
+- **用完整 provider id，不是模型名。**
+- `proto_map` 在启动 shim 时通过环境变量（`LLM_POOL_PROTO` / `VISION_PROTO`）注入，**改完必须重启对应 shim**，只 reload 插件不够。
+- **测速要带 tools 测**：`intern-s2` 不带 tools 时测出 Anthropic 慢 4 倍，带 tools 反而更快，结论相反。群聊场景 AstrBot 一定带 tools。
+- 批量测模型要用**临时端口实例逐个强制单目标**，否则 auto_tune 会让最高分的模型接走所有请求，其他模型根本测不到。
+
 ---
 
 ## 5. 按客户端速查
+
+> 模型数以插件页「模型名册」实拉为准。v1.7.11 的 `metadata.yaml` 写的是 WorkBuddy 21 / Trae 18 / Qoder 36，共 75 个候选。
 
 ### WorkBuddy
 
 | 项 | 值 |
 |---|---|
-| 端口 | 8787（`WB_SHIM_PORT`） |
-| 依赖 | WorkBuddy **桌面端**必须装着（解密要问 app 要密钥） |
-| 凭据 | `%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info` |
-| 加密 | 5.6.0+ 起 token 字段加密，shim 启动 app 取 at-rest 密钥 |
-| 模型 | `space-bunny` 默认，另有 deepseek/minimax/glm/kimi |
+| 端口 | 8787（国内，`WB_SHIM_PORT`）/ 8790（国际 `workbuddy_intl`，同一个 `workbuddy-shim.mjs` + `WB_REGION=global`） |
+| 依赖 | WorkBuddy **桌面端**必须装着（解密要问 app 要 at-rest 密钥） |
+| 凭据 | 账号池 vault `<AstrBot>/data/plugin_data/astrbot_plugin_shim_connector/workbuddy-vault/{cn,global}/`；桌面端 `%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info`（国际版 `workbuddy-desktop-ai.info`） |
+| 国内域名 | `www.codebuddy.cn`（chat / 名册 / billing 都走这里，2026-11-10 起）。回滚用 `WB_CN_CHAT_BASE` / `WB_CN_BILLING_BASE` |
+| 模型 | `space-bunny` 默认，另有 hy3 / hy4 / deepseek / minimax / glm / kimi 等 |
 
 **特有坑**：
 
+- **桌面端只存当前登录的那一个账号**，切号后旧 token 就没了。要多账号用账号池（扫码 / 「检测本地账号」导入）。
+- **额度用尽**（`14018` / `1113` / `6004` / `6005`）：该账号冷却 30 分钟，换同区下一个；同区没了再跨区（`WB_CROSS_REGION=0` 关闭）。响应头 `X-WB-Fallback: account-switch | cross-region` 能看出走没走兜底。
+- **401**：同一个账号可能散落在多个 vault 位置，要全部核对；JWT 的 `exp` 没到期 ≠ token 有效（服务端会主动作废），只能实际调一次判断。完整流程见 SKILL.md「账号池排查流程」。
+- 上游错误码：`11101` = chat 没用 `stream:true` 或 `tool_choice` 传了对象；`11128` = 用了 `role:developer`；`11140` = 多半没带 `X-User-Id`。
 - 桌面端升级后加密格式可能变 → shim 报 keyId 不匹配。等 shim 更新或提 issue。
 - 国际版 `WorkBuddyAI.exe` 在 `WorkBuddyAI` 目录下，插件会自动探测。
 
@@ -518,12 +629,12 @@ curl -H "Authorization: Bearer sk-llm-pool-local" http://127.0.0.1:8792/healthz
 |---|---|
 | 端口 | 8788（`TRAE_SHIM_PORT`） |
 | 依赖 | Trae 桌面端登录态 |
-| 凭据 | 环境变量 `TRAE_AUTH_FILE` 指向的 JSON |
-| 模型 | 6 个，`DeepSeek-V4-Flash-Official` 最稳 |
+| 凭据 | **v1.2.0 起自动发现**：读 `%APPDATA%\Trae CN\User\globalStorage\storage.json` 的 `iCubeAuthInfo` 并解密；账号池 vault `trae-vault/`；`TRAE_AUTH_FILE` 只在自动发现失败时作为覆盖 |
+| 模型 | `DeepSeek-V4-Flash-Official` 最稳 |
 
 **特有坑**：
 
-- **`TRAE_AUTH_FILE` 必须设**，否则 shim 找不到凭据。
+- ~~`TRAE_AUTH_FILE` 必须设~~ —— v1.2.0 起不用设。「检测本地账号」扫不到时，先确认 Trae 桌面端已登录，还不行再手动设 `TRAE_AUTH_FILE`。
 - 每个模型绑自己的 `function`（`solo_work_lite` / `solo_agent`），shim 已内置映射。
 - `content` 必须是数组，不能是字符串（上游 4001）。
 
@@ -533,14 +644,35 @@ curl -H "Authorization: Bearer sk-llm-pool-local" http://127.0.0.1:8792/healthz
 |---|---|
 | 端口 | 8789（`QODER_SHIM_PORT`） |
 | 依赖 | Qoder 桌面端登录态 |
-| 凭据 | `auth.v1.dat`（OSCrypt + DPAPI 解密） |
-| 模型 | 24 个，用内部 key（`qoder-cn/qmodel_38max`） |
+| 凭据 | `%APPDATA%\com.qodercn.app.stable\auth.v1.dat`（OSCrypt + DPAPI 解密）；账号池 vault `qoder-vault/{qoder-cn,qoder}/` |
+| 模型 | 约 36 个（国内 `qoder-cn/*` + 国际 `qoder/*`），用内部 key，如 `qoder-cn/qmodel_38max` |
 
 **特有坑**：
 
 - 国际区（`qoder/xxx`）经常全模型排队（10605），不是本地问题。
-- `/v1/models` 要实时拉上游，慢（10s+）。
+- `/v1/models` 要实时拉上游，慢（10s+），curl 加 `--max-time 30`。
+- **`/v1/models` 403**（11-22 起，未发版）：401/403 不再让整个接口 502，而是该区返回空列表并缓存，另一个区照常返回，返回体的 `_errors` 字段写明哪个区挂了。处理：打开 Qoder 桌面端对应区重新登录，刷新 `auth.v1.dat`。
+- 桌面端每区只有一个登录位。在客户端切号后再点一次「检测本地账号」，账号池才会多一个。
 - COSY 签名的 AES key 每次随机，无法复用。
+
+### vision / llm_pool（轮换层）
+
+| 项 | vision | llm_pool |
+|---|---|---|
+| 端口 | 8791（`VISION_SHIM_PORT`，**不是** `VISION_PORT`） | 8792 |
+| provider | `vision_rotator/vision-auto` | `llm_pool/llm-pool-auto` |
+| 顺序来自 | 插件配置 `vision.priority` | 主链 `cmd_config.json` → `agent_runner.config.model.fallback_provider_ids` |
+| 改主链会影响它吗 | ❌ | ✅ |
+
+**特有坑**：
+
+- **两个轮换层的顺序来源不同，别当成一份。** 之前出过把两个都绑到主链、vision 顺序被文本 fallback 带跑的 bug。
+- **改顺序必须走插件页「轮换层 → 保存并重启」或 Web API `rotation-save`，不要直接改 `cmd_config.json`。** 插件注册 provider 时 `create_provider` 会调 `save_config()`，把 AstrBot 内存里的旧配置整个写回磁盘，手改的 `fallback_provider_ids` 会被覆盖（11-21 踩过三次）。`rotation-save` 返回里 `mainSynced` 和 `restarted` 都必须是 `true`，再看 shim 启动日志里的目标列表确认顺序。
+- llm_pool 的顺序是「主链 `fallback_provider_ids` 优先，插件配置 `llm_pool.priority` 只作备选」，**只改插件配置不生效**。
+- vision / llm_pool 依赖 `ASTRBOT_CONFIG` 环境变量（插件启动时注入）。手动跑这两个 shim 时没设，会启动即退出。
+- 健康分自动调节（v1.5.0）：成功 +5 / 超时 −25 / 其他失败 −12，范围 0～100，初始 70，存在 `shims/.vision-health.json` / `.llm-pool-health.json`，重启不丢。
+- Web API `health?name=vision` 返回里 `rank` ≠ `base_rank`，就说明自动调节在起作用；`reset-health` 一键重置。
+- 上游本来就慢（识图 10～20 秒）时，可以把「超时扣分」调小到 10～15。
 
 ---
 
@@ -551,9 +683,12 @@ curl -H "Authorization: Bearer sk-llm-pool-local" http://127.0.0.1:8792/healthz
 | 插件 | AstrBot 面板「日志」 | 搜 `shim_connector` |
 | **shim** | **`/shim logs <名称>`**，或 `plugin_data/astrbot_plugin_shim_connector/<名称>.log` | 启动日志、上游错误、秒退原因 |
 | AstrBot 模型调用 | 面板日志 | 搜 provider id |
-| shim 秒退 | AstrBot 日志搜 `启动后立即退出` | 插件已自动附上日志尾部 15 行 |
+| shim 秒退 / 意外退出 | AstrBot 日志搜 `启动后立即退出` / `意外退出` | 插件已自动附上日志尾部 |
+| 被拒请求 | `shims/.rejected-requests.jsonl` | 内容审核拒绝时的完整输入（11-22 起） |
+| 轮换层健康分 | `shims/.vision-health.json` / `.llm-pool-health.json`，或 Web API `health?name=vision` | 当前排序、冷却、连续失败 |
+| 耗费统计 | `shims/.*-cost.json`，或 Web API `cost` | 调用数、失败数、credit |
 
-**v1.1.0 已实现日志落盘**，不再需要手动跑 shim 只为看报错。
+**AstrBot 日志会自动轮转**：死循环之类的刷屏事故后，当前日志可能只剩一小段，要精确统计得看 `logs/` 下的归档文件。
 
 ---
 
@@ -608,14 +743,15 @@ else { Write-Host "  未找到 node" -ForegroundColor Red }
 
 | 限制 | 说明 |
 |---|---|
-| 不支持热更新 | 改了 shim 脚本要 `/shim restart` |
-| provider 不会自动删 | 关掉某个 shim 后，之前的 provider 配置还在，需手动删 |
-| 端口冲突不自动发现 | 固定端口，冲突时改配置 |
-| Qoder 模型多但慢 | 24 个模型，`/v1/models` 10s+ |
+| 改 `main.py` 要重启 AstrBot | Python 模块有缓存，reload 插件不一定生效；改框架代码（`astrbot/core/...`）必须整个重启 |
+| 改 shim 脚本要重启那个 shim | `/shim restart` 或 Web API `restart`。v1.4.0 起单个 shim 热启停，不影响其他 shim |
+| 环境变量类配置要重启 shim | `proto_map`、健康分参数等都是启动时注入的 |
+| 热停用不持久 | WebUI / API 停止只对本次运行有效；要永久停用，去配置页关掉对应 shim 的「启用」 |
+| 旧 provider 不会全部自动删 | 通过 WebUI / API 停止时会注销该 shim 的 provider（v1.4.0）；v1.0.0 留下的 `shim_*` 等仍需手动清 |
+| 端口冲突不自动换 | 固定端口，冲突时改配置 |
+| Qoder 模型多但慢 | 约 36 个，`/v1/models` 10s+ |
 | WorkBuddy 依赖桌面端 | 没装 app 就解不开凭据 |
 | 日志只有 2MB 滚动 | 超了只留 `.log.1` 一份，没做多份归档 |
-
-> ~~shim 日志不落盘~~ —— **v1.1.0 已修复**，见第 6 节。
 
 ---
 
@@ -623,23 +759,48 @@ else { Write-Host "  未找到 node" -ForegroundColor Red }
 
 ### 升级
 
-插件页重新安装即可。**注意**：旧 shim 进程不会自动杀，装完执行：
+插件页重新安装即可。旧 shim 进程不会自动杀，装完执行：
 
 ```
 /shim stop
 /shim start
 ```
 
+（或插件页「启动全部」。）新版本改了 `main.py` 的话，还要重启 AstrBot。
+
+**注意**：
+
+- **备份不要放在 `data/plugins/` 里**，否则会被当成残缺插件反复加载（见 1.5）。
+- v1.7.7 起账号凭据存在 `<AstrBot>/data/plugin_data/astrbot_plugin_shim_connector/{workbuddy,trae,qoder}-vault/`，插件更新不会覆盖。老版本放在 `shims/.vault*` 里的凭据，`initialize` 时如果目标目录为空会自动搬过去，并把权限收紧到仅当前用户。
+
 ### 回滚
 
-从 GitHub 拉指定 tag 重装。当前版本 `v1.1.0`。
+从 GitHub 拉指定 tag 重装。**当前版本 `v1.7.11`（2026-11-21）**。
 
-> **v1.0.0 → v1.1.0 变化**：
-> - shim 从 3 个扩到 6 个（新增 workbuddy_intl / vision / llm_pool）
-> - provider id 从 `shim_trae_0` 改成 `trae_shim/<model>`
-> - shim 日志落盘 + `/shim logs` 命令
->
-> 升级后旧的 `shim_*` provider 不会自动删，可手动清理。
+### 版本要点（只列和排障有关的）
+
+| 版本 | 变化 |
+|---|---|
+| 1.1.0 | shim 3 → 6 个；provider id 改为 `<source_id>/<model>`；shim 日志落盘 + `/shim logs` |
+| 1.2.0 | Trae 凭据自动发现，`TRAE_AUTH_FILE` 改为可选 |
+| 1.3.x | 每个 shim 可勾选注册哪些模型；总闸 + 分开关 |
+| 1.4.0 | Web API 热启停；停止时自动注销 provider |
+| 1.4.1 | 换端口遇到端口被占不再假装成功 |
+| 1.5.0 | vision / llm_pool 健康分自动调节 |
+| 1.5.4 | WorkBuddy 额度用尽自动跨区 |
+| 1.6.0 | WorkBuddy 多账号池、扫码登录、余额查询、WebUI 页面 |
+| 1.6.4 | 轮换层可视化编辑 |
+| 1.7.0 | Trae / Qoder 账号池；看门狗；WorkBuddy 国内域名统一 `www.codebuddy.cn` |
+| 1.7.1 / 1.7.4 | 修看门狗误判导致的反复重启 |
+| 1.7.3 | shim 跟随 AstrBot 退出，不留孤儿进程 |
+| 1.7.5 / 1.7.6 | shim 没跑时也能「检测本地账号」；Trae / Qoder 桌面端也能扫 |
+| 1.7.7 | 凭据迁到 `plugin_data`，权限收紧 |
+| 1.7.9 | vision 拒答检测；单目标超时改为动态预算 |
+| 1.7.10 | 「启动全部」按钮；加载 15 秒后补偿启动；账号接口自动拉起 shim |
+| 1.7.11 | llm_pool 支持 Anthropic 协议（`proto_map`） |
+| 11-21～22（未发版） | vision 支持 Anthropic；SSE 错误解析 + 内容审核不扣分 + 输入净化；Qoder 403 不再整体 502；shim 退出日志分级 |
+
+> 从 v1.0.0 升上来的：旧的 `shim_*` provider 不会自动删，可手动清理。
 
 ---
 
@@ -652,10 +813,12 @@ else { Write-Host "  未找到 node" -ForegroundColor Red }
 3. `/shim logs <出问题的那个>` 的输出
 4. AstrBot 日志里含 `shim_connector` 的行
 5. 哪个客户端、什么模型、错误表现（空/超时/报错码）
+6. 插件版本（`metadata.yaml` 的 `version`）
+7. 轮换层问题：Web API `health?name=vision` 或 `health?name=llm_pool` 的输出
 
 ---
 
-## 11. ✅ shim 日志落盘（v1.1.0 已实现）
+## 11. 附录：shim 日志落盘的设计记录（v1.1.0，历史资料）
 
 > 本节从「待实现施工单」改为「实现记录」。
 > **v1.1.0 已按下面的设计落地**，此节保留作为设计说明与维护参考。
@@ -825,3 +988,50 @@ if proc.poll() is not None:
 | 修 `already exists` 误报 | 存在性检查要同时查 `default_conf` 和 `inst_map` |
 
 详见 SKILL.md 的「provider 是怎么注册的」一节。
+
+---
+
+## 12. Web API 速查（v1.4.0 起）
+
+地址：
+
+```
+http://127.0.0.1:6185/api/v1/plugins/extensions/astrbot_plugin_shim_connector/<接口>
+```
+
+需要带已登录面板的 token（`Authorization: Bearer <WebUI token>`）。6185 是本机面板端口。
+
+> 部分旧文档和示例写的是 `/api/plug/astrbot_plugin_shim_connector/<接口>`，那是旧路径。以上面带 `v1` 的路径为准（AGENTS.md「插件 API 路径」：少了 `v1` 会 404）。
+
+| 类别 | 接口 |
+|---|---|
+| 启停 | `status`（GET）；`start` / `stop` / `restart` / `toggle`（POST，请求体 `{"name":"trae"}`）；`start-all`（POST） |
+| 环境 | `node/check`（GET） |
+| 模型 | `catalog` / `models`（GET）；`refresh-models` / `select-models`（POST） |
+| 账号池 | `accounts` / `accounts/current` / `accounts/scan`（GET）；`accounts/import` / `accounts/switch` / `accounts/delete` / `accounts/test`（POST）。都支持 `?shim=workbuddy\|trae\|qoder` |
+| 扫码登录 | `login/start`（POST）；`login/poll`（GET） |
+| 轮换层 | `rotation-targets`（GET）；`rotation-save`（POST）；`health?name=vision\|llm_pool`（GET）；`reset-health`（POST）；`auto-tune`（GET / POST） |
+| 耗费 | `cost`（GET）；`cost/reset`（POST） |
+
+例：
+
+```bash
+curl -H "Authorization: Bearer <WebUI token>" \
+  http://127.0.0.1:6185/api/v1/plugins/extensions/astrbot_plugin_shim_connector/status
+
+curl -X POST -H "Content-Type: application/json" -H "Authorization: Bearer <WebUI token>" \
+  -d '{"name":"vision"}' \
+  http://127.0.0.1:6185/api/v1/plugins/extensions/astrbot_plugin_shim_connector/restart
+```
+
+---
+
+## 13. 给 AI 的排障纪律（摘要，完整见 `AGENTS.md` / `SKILL.md`）
+
+- **不准关闭或重启 AstrBot**，除非用户明确说。验证代码只重启单个 shim，或起临时端口的独立实例。
+- 没明确说「推送 / 上传 / 提交 github」就不 `git push`；版本号只在发布时按用户指定的升。
+- **排查 OneBot 反向 ws 时，不要用模拟客户端连生产端口**（6199），会抢走 NapCat 的会话，让真实调用更卡。
+- 机器人整体不回话、API 全部超时，先怀疑 NapCat 假死（TCP 还连着但不响应），重启 NapCat 往往就好。
+- 说「测过了」必须用真实配置、真实上游跑过。
+- 改代码要同时同步源码和部署目录，换行符别混（出过 `\r\r\n`）；同步只能「源码 → 部署」，不能反向写回。
+
