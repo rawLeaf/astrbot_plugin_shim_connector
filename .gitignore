@@ -19,6 +19,11 @@ shims/.trae-cost.json
 shims/.qoder-cost.json
 shims/.vision-cost.json
 shims/.llm-pool-cost.json
+# 运行时数据（现已迁到 plugin_data，旧位置仍忽略以防回退）
+shims/.rejected-requests.jsonl
+shims/.llm-pool-blacklist.json*
+shims/.llm-pool-ever-exhausted.json*
+shims/.wb-models.json
 # vault 备份 / 任何 vault* 变体（含 token）
 shims/.vault*
 shims/**/.vault*

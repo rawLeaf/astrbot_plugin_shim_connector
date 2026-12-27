@@ -9,6 +9,13 @@
 
 ## [1.7.12] — 2026-12-03
 
+### 修复：运行时数据持久化迁到 plugin_data（市场评审整改）
+
+- 五个 shim 的耗费、健康分、模型探测结果、被拒请求、黑名单等运行时文件，统一改存 `<data>/plugin_data/astrbot_plugin_shim_connector/`
+- `main.py` 启动 shim 时注入 `WB_COST_FILE` / `WB_DISCOVERED_FILE` / `TRAE_COST_FILE` / `QODER_COST_FILE` / `VISION_COST_FILE` / `VISION_HEALTH_FILE` / `LLM_POOL_COST_FILE` / `LLM_POOL_HEALTH_FILE` / `LLM_POOL_REJECT_LOG` / `LLM_POOL_BLACKLIST_FILE` / `LLM_POOL_EVER_FILE` / `LLM_POOL_REQUEST_LOG`
+- 新增 `shims/_runtime-data.mjs`：独立运行时也默认解析到 plugin_data，不再写回插件安装目录
+- 启动时一次性迁移旧位置文件（目标更新时不覆盖）
+
 ### 新增：llm_pool `weighted` 加权随机策略
 
 第三种轮换策略（原来只有 `priority` / `roundrobin`）：

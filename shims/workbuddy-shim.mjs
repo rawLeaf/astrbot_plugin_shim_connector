@@ -36,6 +36,7 @@ import { existsSync, readdirSync, readFileSync, statSync, writeFileSync, mkdirSy
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { dataFile, dataDir } from "./_runtime-data.mjs";
 
 
 // ── 父进程守护 ──────────────────────────────────────────────
@@ -209,8 +210,8 @@ const PROBE_CANDIDATES = [
 //
 // 这里累计到内存 + 定期落盘，供 /cost 查询。
 
-const COST_FILE = process.env.WB_COST_FILE ||
-  join(fileURLToPath(new URL(".", import.meta.url)), ".wb-cost.json");
+// 运行时数据统一放 plugin_data（见 _runtime-data.mjs），不写进插件安装目录
+const COST_FILE = dataFile("WB_COST_FILE", "wb-cost.json");
 
 /** 每个模型的累计耗费。 */
 let costStats = (() => {
@@ -409,9 +410,8 @@ async function fetchBalance(cred, force = false) {
 //   "account": { "uid": "...", "nickname": "...", "uin": "..." }
 // }
 
-/** vault 根目录。默认在 shim 同级的 .vault/，可用 WB_VAULT_DIR 覆盖。 */
-const VAULT_DIR = process.env.WB_VAULT_DIR ||
-  join(fileURLToPath(new URL(".", import.meta.url)), ".vault");
+/** vault 根目录。默认在 plugin_data/workbuddy-vault/，可用 WB_VAULT_DIR 覆盖。 */
+const VAULT_DIR = dataDir("WB_VAULT_DIR", "workbuddy-vault");
 
 /** 一区的 vault 目录。 */
 function vaultDirOf(region) {
@@ -1310,11 +1310,10 @@ async function fetchRoster(cred, force = false) {
 // ── 模型探测（「刷新模型」）──────────────────────────────────
 
 /**
- * 探测结果缓存文件。放在 shim 脚本同目录，下次启动直接读，
+ * 探测结果缓存文件。放在 plugin_data，下次启动直接读，
  * 避免每次启动都要重新撞一遍（37 个候选 × 每个 3-30 秒）。
  */
-const DISCOVERED_FILE = process.env.WB_DISCOVERED_FILE ||
-  join(fileURLToPath(new URL(".", import.meta.url)), ".wb-models.json");
+const DISCOVERED_FILE = dataFile("WB_DISCOVERED_FILE", "wb-models.json");
 
 /** 读上次探测结果。 */
 function loadDiscovered() {
@@ -3120,5 +3119,4 @@ process.on("beforeExit", (code) => {
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  */
-
 

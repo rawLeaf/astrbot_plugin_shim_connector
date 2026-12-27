@@ -412,7 +412,7 @@ data: {"type":"error","error":{"type":"content_check_error","message":"The reque
 | 先按 SSE 解析再按 JSON | 日志出现 `[llm-pool][SSE-ERROR]` / `[vision-shim][SSE-ERROR]`，detail 是 `content check rejected: ...` |
 | 内容审核**不扣分、不冷却** | 换模型也是同一套审核，扣分只会把整个池扣光 |
 | 请求先净化 | 删掉不可见控制字符（U+1160–11FF、U+200B–200F、U+202A–202E、U+2060–2064、U+2066–2069、BOM），再删平台卡片里的空链接、非标准协议链接、markdown 图片（改成 `[图片]`） |
-| 被拒请求落盘 | 完整输入写进 `shims/.rejected-requests.jsonl`，一行一条 |
+| 被拒请求落盘 | 完整输入写进 `plugin_data/astrbot_plugin_shim_connector/rejected-requests.jsonl`，一行一条 |
 
 ### 常见触发源
 
@@ -423,7 +423,7 @@ data: {"type":"error","error":{"type":"content_check_error","message":"The reque
 
 ### 排查
 
-1. 看 `.rejected-requests.jsonl` 最后几条，逐字符找可疑内容
+1. 看 `plugin_data/astrbot_plugin_shim_connector/rejected-requests.jsonl` 最后几条，逐字符找可疑内容
 2. 如果是新类型，补进私有适配层的净化正则
 3. 改完 `/shim restart llm_pool`（或 vision）
 
@@ -670,7 +670,7 @@ curl -H "Authorization: Bearer sk-llm-pool-local" http://127.0.0.1:8792/healthz
 - **改顺序必须走插件页「轮换层 → 保存并重启」或 Web API `rotation-save`，不要直接改 `cmd_config.json`。** 插件注册 provider 时 `create_provider` 会调 `save_config()`，把 AstrBot 内存里的旧配置整个写回磁盘，手改的 `fallback_provider_ids` 会被覆盖（11-21 踩过三次）。`rotation-save` 返回里 `mainSynced` 和 `restarted` 都必须是 `true`，再看 shim 启动日志里的目标列表确认顺序。
 - llm_pool 的顺序是「主链 `fallback_provider_ids` 优先，插件配置 `llm_pool.priority` 只作备选」，**只改插件配置不生效**。
 - vision / llm_pool 依赖 `ASTRBOT_CONFIG` 环境变量（插件启动时注入）。手动跑这两个 shim 时没设，会启动即退出。
-- 健康分自动调节（v1.5.0）：成功 +5 / 超时 −25 / 其他失败 −12，范围 0～100，初始 70，存在 `shims/.vision-health.json` / `.llm-pool-health.json`，重启不丢。
+- 健康分自动调节（v1.5.0）：成功 +5 / 超时 −25 / 其他失败 −12，范围 0～100，初始 70，存在 `plugin_data/astrbot_plugin_shim_connector/vision-health.json` / `llm-pool-health.json`，重启不丢。
 - Web API `health?name=vision` 返回里 `rank` ≠ `base_rank`，就说明自动调节在起作用；`reset-health` 一键重置。
 - 上游本来就慢（识图 10～20 秒）时，可以把「超时扣分」调小到 10～15。
 
@@ -684,9 +684,9 @@ curl -H "Authorization: Bearer sk-llm-pool-local" http://127.0.0.1:8792/healthz
 | **shim** | **`/shim logs <名称>`**，或 `plugin_data/astrbot_plugin_shim_connector/<名称>.log` | 启动日志、上游错误、秒退原因 |
 | AstrBot 模型调用 | 面板日志 | 搜 provider id |
 | shim 秒退 / 意外退出 | AstrBot 日志搜 `启动后立即退出` / `意外退出` | 插件已自动附上日志尾部 |
-| 被拒请求 | `shims/.rejected-requests.jsonl` | 内容审核拒绝时的完整输入（11-22 起） |
-| 轮换层健康分 | `shims/.vision-health.json` / `.llm-pool-health.json`，或 Web API `health?name=vision` | 当前排序、冷却、连续失败 |
-| 耗费统计 | `shims/.*-cost.json`，或 Web API `cost` | 调用数、失败数、credit |
+| 被拒请求 | `plugin_data/astrbot_plugin_shim_connector/rejected-requests.jsonl` | 内容审核拒绝时的完整输入（11-22 起） |
+| 轮换层健康分 | `plugin_data/astrbot_plugin_shim_connector/vision-health.json` / `llm-pool-health.json`，或 Web API `health?name=vision` | 当前排序、冷却、连续失败 |
+| 耗费统计 | `plugin_data/astrbot_plugin_shim_connector/*-cost.json`，或 Web API `cost` | 调用数、失败数、credit |
 
 **AstrBot 日志会自动轮转**：死循环之类的刷屏事故后，当前日志可能只剩一小段，要精确统计得看 `logs/` 下的归档文件。
 
@@ -1034,4 +1034,3 @@ curl -X POST -H "Content-Type: application/json" -H "Authorization: Bearer <WebU
 - 机器人整体不回话、API 全部超时，先怀疑 NapCat 假死（TCP 还连着但不响应），重启 NapCat 往往就好。
 - 说「测过了」必须用真实配置、真实上游跑过。
 - 改代码要同时同步源码和部署目录，换行符别混（出过 `\r\r\n`）；同步只能「源码 → 部署」，不能反向写回。
-

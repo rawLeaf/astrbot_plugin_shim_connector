@@ -22,6 +22,7 @@ import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { execFileSync } from "node:child_process";
+import { dataFile } from "./_runtime-data.mjs";
 
 // ── 私有适配层（不进 GitHub 仓库）──────────────────────
 // 内容审核拒绝识别属于本机部署的隐私适配。
@@ -90,8 +91,7 @@ if (PARENT_PID > 0) {
 // 累计每个模型的调用次数、token 用量、以及上游返回的成本字段（若有）。
 // 落盘到 .vision-cost.json，供 /cost 查询。
 
-const COST_FILE = process.env.VISION_COST_FILE ||
-  join(fileURLToPath(new URL(".", import.meta.url)), ".vision-cost.json");
+const COST_FILE = dataFile("VISION_COST_FILE", "vision-cost.json");
 
 let costStats = (() => {
   try {
@@ -390,9 +390,8 @@ const INITIAL_SCORE = Number(process.env.VISION_INITIAL_SCORE ?? 70) || 70;
 /** 是否启用自动调节。 */
 const AUTO_TUNE = (process.env.VISION_AUTO_TUNE ?? "1") !== "0";
 
-/** 健康分持久化文件（与 shim 同目录）。 */
-const HEALTH_FILE = process.env.VISION_HEALTH_FILE ||
-  join(fileURLToPath(new URL(".", import.meta.url)), ".vision-health.json");
+/** 健康分持久化文件（plugin_data）。 */
+const HEALTH_FILE = dataFile("VISION_HEALTH_FILE", "vision-health.json");
 
 /** 读上次的健康分。 */
 function loadHealth() {
@@ -1405,4 +1404,3 @@ process.on("beforeExit", (code) => {
  *
  * MIT License — 同项目根目录 LICENSE。
  */
-

@@ -21,6 +21,7 @@ import { fileURLToPath } from "node:url";
 import { homedir } from "node:os";
 import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
+import { dataFile, dataDir } from "./_runtime-data.mjs";
 
 
 
@@ -80,8 +81,7 @@ if (PARENT_PID > 0) {
 // 累计每个模型的调用次数、token 用量、以及上游返回的成本字段（若有）。
 // 落盘到 .qoder-cost.json，供 /cost 查询。
 
-const COST_FILE = process.env.QODER_COST_FILE ||
-  join(fileURLToPath(new URL(".", import.meta.url)), ".qoder-cost.json");
+const COST_FILE = dataFile("QODER_COST_FILE", "qoder-cost.json");
 
 let costStats = (() => {
   try {
@@ -212,8 +212,7 @@ const REGIONS = {
 //
 // 2026-11-13：参照 dsh-connect-qoder 的凭据模型，补多账号支持。
 
-const QODER_VAULT = process.env.QODER_VAULT_DIR ||
-  join(fileURLToPath(new URL(".", import.meta.url)), ".qoder-vault");
+const QODER_VAULT = dataDir("QODER_VAULT_DIR", "qoder-vault");
 
 /** 账号 id：sha256(region + userID) 前 24 位。 */
 function qoderAccountId(region, userID) {

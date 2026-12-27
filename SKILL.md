@@ -719,6 +719,9 @@ git add --dry-run -A
 shims/.vault*
 shims/**/.vault*
 shims/.wb-cost.json
+shims/.rejected-requests.jsonl
+shims/.llm-pool-blacklist.json*
+shims/.llm-pool-ever-exhausted.json*
 shims/.vision-health.json
 shims/.llm-pool-health.json
 shims/.wb-models.json

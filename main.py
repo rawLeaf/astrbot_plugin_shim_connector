@@ -826,6 +826,16 @@ class ShimConnector(Star):
                     f"[shim_connector] 准备 {_vn} vault 目录失败: {exc}"
                 )
 
+        # 运行时数据（耗费 / 健康分 / 探测结果 / 被拒请求 / 黑名单）
+        # 一次性迁移到 plugin_data，避免留在插件安装目录里
+        for _pn in ("workbuddy", "trae", "qoder", "vision", "llm_pool"):
+            try:
+                self._shim_persist_env(_pn)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    f"[shim_connector] 准备 {_pn} 运行时数据目录失败: {exc}"
+                )
+
         all_defs = self._all_defs()
         prev_alive = self._load_prev_alive()
         started = []
@@ -1521,6 +1531,15 @@ class ShimConnector(Star):
                     f"[shim_connector] {name} vault 目录设置失败: {exc}"
                 )
 
+        # 运行时数据（耗费 / 健康分 / 探测结果 / 被拒请求 / 黑名单）
+        # 统一重定向到 plugin_data，不写进插件安装目录
+        try:
+            env.update(self._shim_persist_env(name))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                f"[shim_connector] {name} 运行时数据路径设置失败: {exc}"
+            )
+
         # vision：图片理解专用，保持自己的独立顺序
         #
         # 2026-11-13 修正：不能跟 llm_pool 共用主链顺序。
@@ -2040,6 +2059,68 @@ class ShimConnector(Star):
     def _log_path(self, name: str) -> Path:
         """某个 shim 的日志文件路径。"""
         return self._log_dir() / f"{name}.log"
+
+    def _runtime_data_specs(self) -> dict[str, list[tuple[str, str]]]:
+        """各 shim 需要跨重启保留的运行时文件：(环境变量, 旧文件名)。
+
+        旧文件在插件安装目录 shims/ 下（历史遗留）；新位置统一为
+        <data>/plugin_data/<插件名>/<去掉前导点的文件名>。
+        """
+        return {
+            "workbuddy": [
+                ("WB_COST_FILE", ".wb-cost.json"),
+                ("WB_DISCOVERED_FILE", ".wb-models.json"),
+            ],
+            "trae": [("TRAE_COST_FILE", ".trae-cost.json")],
+            "qoder": [("QODER_COST_FILE", ".qoder-cost.json")],
+            "vision": [
+                ("VISION_COST_FILE", ".vision-cost.json"),
+                ("VISION_HEALTH_FILE", ".vision-health.json"),
+            ],
+            "llm_pool": [
+                ("LLM_POOL_COST_FILE", ".llm-pool-cost.json"),
+                ("LLM_POOL_HEALTH_FILE", ".llm-pool-health.json"),
+                ("LLM_POOL_REJECT_LOG", ".rejected-requests.jsonl"),
+                ("LLM_POOL_BLACKLIST_FILE", ".llm-pool-blacklist.json"),
+                ("LLM_POOL_EVER_FILE", ".llm-pool-ever-exhausted.json"),
+                ("LLM_POOL_REQUEST_LOG", ""),
+            ],
+        }
+
+    def _migrate_legacy_runtime_file(self, legacy: Path, target: Path) -> None:
+        """把旧运行时文件迁到 plugin_data（目标更新时不覆盖）。"""
+        try:
+            if not legacy.is_file():
+                return
+            if target.exists():
+                if legacy.stat().st_mtime > target.stat().st_mtime:
+                    shutil.copy2(legacy, target)
+                legacy.unlink()
+            else:
+                try:
+                    legacy.replace(target)
+                except OSError:
+                    shutil.copy2(legacy, target)
+                    legacy.unlink()
+            logger.info(
+                f"[shim_connector] 运行时数据已迁移: {legacy.name} → {target}"
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                f"[shim_connector] 运行时数据迁移失败（{legacy} → {target}）: {exc}"
+            )
+
+    def _shim_persist_env(self, name: str) -> dict[str, str]:
+        """给 shim 注入运行时数据路径环境变量（全部指向 plugin_data）。"""
+        base = self._log_dir()
+        out = {"SHIM_PLUGIN_DATA_DIR": str(base)}
+        for env_key, legacy_name in self._runtime_data_specs().get(name, []):
+            filename = legacy_name.lstrip(".") if legacy_name else "llm_pool_requests.log"
+            target = base / filename
+            if legacy_name:
+                self._migrate_legacy_runtime_file(SHIM_DIR / legacy_name, target)
+            out[env_key] = str(target)
+        return out
 
     def _rotate_log(self, log_path: Path) -> None:
         """超过阈值就改名成 .1（覆盖旧备份）。"""

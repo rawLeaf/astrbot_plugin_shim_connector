@@ -20,6 +20,7 @@ import { createDecipheriv, createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync, readdirSync, mkdirSync, renameSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
+import { dataFile, dataDir } from "./_runtime-data.mjs";
 
 
 
@@ -148,8 +149,7 @@ function loadCredentialFromDesktop() {
 // 2026-11-13：trae-shim 原来只用 credentials 里的**第一个**账号，
 // 现在支持多个、页面可勾选排序、额度用尽自动换号。
 
-const TRAE_VAULT = process.env.TRAE_VAULT_DIR ||
-  join(fileURLToPath(new URL(".", import.meta.url)), ".trae-vault");
+const TRAE_VAULT = dataDir("TRAE_VAULT_DIR", "trae-vault");
 
 /** Trae 账号 id：sha256(edition + userId) 前 24 位（对齐 dsh-connect-trae）。 */
 function traeAccountId(rec) {
@@ -305,8 +305,7 @@ function importTraeFromDsh(region = "cn") {
 // 累计每个模型的调用次数、token 用量、以及上游返回的成本字段（若有）。
 // 落盘到 .trae-cost.json，供 /cost 查询。
 
-const COST_FILE = process.env.TRAE_COST_FILE ||
-  join(fileURLToPath(new URL(".", import.meta.url)), ".trae-cost.json");
+const COST_FILE = dataFile("TRAE_COST_FILE", "trae-cost.json");
 
 let costStats = (() => {
   try {

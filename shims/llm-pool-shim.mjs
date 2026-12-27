@@ -19,6 +19,7 @@ import { createServer } from "node:http";
 import { readFileSync, existsSync, writeFileSync, appendFileSync } from "node:fs";  // 2026-12-02 加 appendFileSync
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
+import { dataFile } from "./_runtime-data.mjs";
 
 
 
@@ -79,11 +80,9 @@ if (PARENT_PID > 0) {
 // 落盘到 .llm-pool-cost.json，供 /cost 查询。
 
 /** 🆕 2026-11-21：被内容审核拒绝的请求记录（每行一个 JSON）。 */
-const REJECT_LOG_FILE =
-  process.env.LLM_POOL_REJECT_LOG ||
-  join(fileURLToPath(new URL(".", import.meta.url)), ".rejected-requests.jsonl");
-const COST_FILE = process.env.LLM_POOL_COST_FILE ||
-  join(fileURLToPath(new URL(".", import.meta.url)), ".llm-pool-cost.json");
+const REJECT_LOG_FILE = dataFile("LLM_POOL_REJECT_LOG", "rejected-requests.jsonl");
+const COST_FILE = dataFile("LLM_POOL_COST_FILE", "llm-pool-cost.json");
+const REQUEST_LOG_FILE = dataFile("LLM_POOL_REQUEST_LOG", "llm_pool_requests.log");
 
 let costStats = (() => {
   try {
@@ -311,15 +310,13 @@ const INITIAL_SCORE = Number(process.env.LLM_POOL_INITIAL_SCORE ?? 60) || 60;
 const AUTO_TUNE = (process.env.LLM_POOL_AUTO_TUNE ?? "1") !== "0";
 
 /** 健康分持久化文件（与 shim 同目录）。 */
-const HEALTH_FILE = process.env.LLM_POOL_HEALTH_FILE ||
-  join(fileURLToPath(new URL(".", import.meta.url)), ".llm-pool-health.json");
+const HEALTH_FILE = dataFile("LLM_POOL_HEALTH_FILE", "llm-pool-health.json");
 
 /** 2026-12-03：额度耗尽黑名单（持久化，跨天也不自动恢复，需手动清）。
  *  格式：{ "target_id": "2026-12-03", ... }
  *  只记录「每日额度耗尽」这种不可恢复的失败；普通超时/500 不进这里。
  */
-const BLACKLIST_FILE = process.env.LLM_POOL_BLACKLIST_FILE ||
-  join(fileURLToPath(new URL(".", import.meta.url)), ".llm-pool-blacklist.json");
+const BLACKLIST_FILE = dataFile("LLM_POOL_BLACKLIST_FILE", "llm-pool-blacklist.json");
 
 /** 读黑名单（id → 加入日期）。 */
 function loadBlacklist() {
@@ -364,8 +361,7 @@ function saveBlacklist(map) {
  *       抢光后再被拉黑，自然退出。
  * ──────────────────────────────────────────────────────── */
 
-const EVER_EXHAUSTED_FILE = process.env.LLM_POOL_EVER_FILE ||
-  join(fileURLToPath(new URL(".", import.meta.url)), ".llm-pool-ever-exhausted.json");
+const EVER_EXHAUSTED_FILE = dataFile("LLM_POOL_EVER_FILE", "llm-pool-ever-exhausted.json");
 
 /** 读「曾额度耗尽」名单。 */
 function loadEverExhausted() {
@@ -1255,10 +1251,7 @@ async function handleChat(req, res) {
         console.error("[llm-pool] " + _line);
         // 2026-12-02：同时写文件，避免被父进程吞掉
         try {
-          const _reqLog = process.env.LLM_POOL_REQUEST_LOG || (process.env.ASTRBOT_CONFIG
-            ? join(process.env.ASTRBOT_CONFIG, "..", "plugin_data", "astrbot_plugin_shim_connector", "llm_pool_requests.log")
-            : "");
-          if (_reqLog) appendFileSync(_reqLog, _line + "\n", "utf8");
+          appendFileSync(REQUEST_LOG_FILE, _line + "\n", "utf8");
         } catch (_fe) { /* ignore */ }
       } catch (_le) {
         console.error("[llm-pool] " + t.id + " OK " + ms + "ms");
@@ -1715,4 +1708,3 @@ process.on("beforeExit", (code) => {
  *
  * MIT License — 同项目根目录 LICENSE。
  */
-
