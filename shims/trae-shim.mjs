@@ -638,6 +638,14 @@ function resolveModel(input) {
   return { id, fn: entry?.fn ?? "solo_work_lite", entry };
 }
 
+// 2026-12-27: Trae CN 3.4.42+ 主对话切到 agent-v3 加密协议（明文入口返回 4011 U002）
+const AGENT_V3_URL = new URL("./trae-agent-v3.mjs", import.meta.url).href;
+let _agentV3 = null;
+async function getAgentV3() {
+  if (!_agentV3) _agentV3 = await import(AGENT_V3_URL);
+  return _agentV3;
+}
+
 // Trae 桌面端的稳定身份（来自 %APPDATA%/Trae CN 的 storage.json / machineid）
 const TRAE_IDENTITY = {
   machineId: process.env.TRAE_MACHINE_ID ?? "",
@@ -1106,12 +1114,25 @@ async function handleChat(req, res) {
     }
 
     try {
-      upstream = await fetch(CHAT_BASE + CHAT_PATH, {
-        method: "POST",
-        headers: buildHeaders(usedCred),
-        body,
-        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(180000)]),
-      });
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(180000)]);
+      let payload = null;
+      try { payload = JSON.parse(body); } catch { /* ignore */ }
+      const canUseV3 = payload && (!Array.isArray(payload.tools) || payload.tools.length === 0);
+      if (canUseV3) {
+        // agent-v3 加密入口（Trae CN 3.4.42+ 唯一可用通道）
+        const v3 = await getAgentV3();
+        const identity = await v3.readTraeCnIdentity();
+        const v3Text = await v3.agentV3ChatToSseText(payload, usedCred, identity, signal);
+        upstream = new Response(v3Text, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+      } else {
+        // 带 tools 的请求仍走旧路径（agent-v3 工具声明语义不同，避免丢失）
+        upstream = await fetch(CHAT_BASE + CHAT_PATH, {
+          method: "POST",
+          headers: buildHeaders(usedCred),
+          body,
+          signal,
+        });
+      }
     } catch (error) {
       lastError = "transport error: " + String(error);
       continue;

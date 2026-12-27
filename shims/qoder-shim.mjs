@@ -525,7 +525,30 @@ async function fetchCatalog(regionId) {
     redirect: "error",
     signal: AbortSignal.timeout(30000),
   });
-  if (!res.ok) throw new Error("model list HTTP " + res.status);
+  if (!res.ok) {
+    // P0（2026-11-22）：错误里带上是哪个 region 挂的。
+    // 原来只报 "model list HTTP 403"，两个 region 混在一起看不出是谁。
+    //
+    // P2：401/403 是确定性错误（token 过期/无权限），
+    // AstrBot 的 request_retry 会重试 3 次、每次 30 秒超时，纯浪费。
+    // 这里不抛，返回空列表 + 缓存，避免反复打上游。
+    const text = await res.text().catch(() => "");
+    const detail =
+      "model list HTTP " + res.status +
+      " (region=" + regionId +
+      ", userID=" + String(cred.userID || "?").slice(0, 8) + "...) " +
+      text.slice(0, 200);
+
+    if (res.status === 401 || res.status === 403) {
+      console.warn(
+        "[qoder-shim] 名册鉴权失败，缓存空结果避免重试： " + detail +
+        "\n  处理：打开 Qoder 桌面端（" + regionId + "）重新登录，刷新 auth.v1.dat",
+      );
+      catalogCache.set(regionId, []);
+      return [];
+    }
+    throw new Error(detail);
+  }
   const doc = await res.json();
 
   // 遍历所有分组，按 key 去重
@@ -1236,9 +1259,15 @@ const server = createServer((req, res) => {
 
   if (req.method === "GET" && (url === "/v1/models" || url === "/v1/models/")) {
     (async () => {
-      try {
-        const data = [];
-        for (const region of Object.keys(REGIONS)) {
+      // P1（2026-11-22）：单 region 失败不影响整体。
+      //
+      // 原来是两个 region 串行、任一抛错整个 /v1/models 就 502。
+      // 结果：一个区的 token 过期 → AstrBot 设置页卡 3 次重试（每次 30s）
+      // 才降级渲染。现在一个挂了另一个还能用。
+      const data = [];
+      const errors = [];
+      for (const region of Object.keys(REGIONS)) {
+        try {
           for (const m of await fetchCatalog(region)) {
             data.push({
               id: region + "/" + m.key,
@@ -1254,11 +1283,21 @@ const server = createServer((req, res) => {
               display_name: m.name ?? m.key,
             });
           }
+        } catch (e) {
+          errors.push(region + ": " + String(e).slice(0, 120));
         }
-        sendJson(res, 200, { object: "list", data });
-      } catch (error) {
-        sendError(res, 502, String(error), "upstream");
       }
+      // 全部失败才报 502；有部分成功就返回能拿到的
+      if (data.length === 0 && errors.length > 0) {
+        sendError(res, 502, errors.join(" | "), "upstream");
+        return;
+      }
+      sendJson(res, 200, {
+        object: "list",
+        data,
+        // 顺带把失败的 region 带出去，前端可提示
+        ...(errors.length > 0 ? { _errors: errors } : {}),
+      });
     })();
     return;
   }
@@ -1268,8 +1307,15 @@ const server = createServer((req, res) => {
     (async () => {
       try {
         const models = [];
+        const v3errors = [];
         for (const region of Object.keys(REGIONS)) {
-          const list = await fetchCatalog(region);
+          let list = [];
+          try {
+            list = await fetchCatalog(region);
+          } catch (e) {
+            v3errors.push(region + ": " + String(e).slice(0, 120));
+            continue;
+          }
           for (const m of list) {
             // 免费判定：price_factor === 0 才是真免费（这条最可靠）
             //
@@ -1315,6 +1361,8 @@ const server = createServer((req, res) => {
           source: "algo/api/v2/model/list",
           fetchedAt: new Date().toISOString(),
           models,
+          // 失败的 region 一并带出，前端可提示（P1，2026-11-22）
+          ...(v3errors.length > 0 ? { _errors: v3errors } : {}),
         });
       } catch (e) {
         sendError(res, 502, String(e), "roster_failed");

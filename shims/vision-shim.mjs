@@ -17,9 +17,20 @@
 
 import { createServer } from "node:http";
 import { randomUUID } from "node:crypto";
-import { readFileSync, existsSync, writeFileSync } from "node:fs";
+import { readFileSync, existsSync, writeFileSync, unlinkSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { execFileSync } from "node:child_process";
+
+// ── 私有适配层（不进 GitHub 仓库）──────────────────────
+// 内容审核拒绝识别属于本机部署的隐私适配。
+// 没有 _private-adapters.mjs 时降级为「不识别，按普通失败处理」。
+let PRIV = null;
+try {
+  PRIV = await import("./_private-adapters.mjs");
+} catch { /* 纯桥接模式 */ }
+
 
 
 
@@ -303,6 +314,16 @@ const DEFAULT_TARGET_IDS = [
  *   "roundrobin" —— 依次轮换，均摊负载
  */
 const STRATEGY = (process.env.VISION_STRATEGY ?? "priority").trim().toLowerCase();
+// 2026-12-04：兜底模型（收费）—— 只在其他全部失败后才用
+const DEPRIORITIZED = new Set(
+  String(process.env.VISION_DEPRIORITIZE ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean),
+);
+
+// 2026-12-04：兜底模型的权重乘数（越小越不容易被随机选中）
+const DEPRIORITY_FACTOR = 0.0001;
 
 /** 优先级模式下的失败降级阈值：连续失败几次就跳到下一个。 */
 const FAIL_THRESHOLD = Number(process.env.VISION_FAIL_THRESHOLD ?? 2) || 2;
@@ -312,6 +333,33 @@ const TARGET_IDS =
   TARGETS_ENV.trim() !== ""
     ? TARGETS_ENV.split(",").map((s) => s.trim()).filter(Boolean)
     : DEFAULT_TARGET_IDS;
+
+// ── 协议选择（2026-11-21 新增）───────────────────────────────
+//
+// 默认全部走 OpenAI Chat。部分模型在 Anthropic Messages 协议下明显更快
+// （实测 Sage-S2.1-Flash 识图 13.2s → 5.6s）。
+//
+// 环境变量格式：id=proto,id=proto
+//   VISION_PROTO="intern_source/Sage-S2.1-Flash=anthropic"
+//
+// 不设时行为与旧版完全一致（全部走 openai）。
+const PROTO_ENV = process.env.VISION_PROTO ?? "";
+const TARGET_PROTO = Object.fromEntries(
+  PROTO_ENV.split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((s) => {
+      const i = s.indexOf("=");
+      return i > 0 ? [s.slice(0, i).trim(), s.slice(i + 1).trim().toLowerCase()] : null;
+    })
+    .filter(Boolean),
+);
+
+/** 取某目标该用的协议。 */
+function protoOf(id) {
+  const v = TARGET_PROTO[id];
+  return v === "anthropic" ? "anthropic" : "openai";
+}
 
 // ── 自动调节（health score）─────────────────────────────────
 //
@@ -331,6 +379,8 @@ const SCORE_MAX = 100;
 const SCORE_MIN = 0;
 /** 成功一次加多少。 */
 const RECOVER_STEP = Number(process.env.VISION_RECOVER_STEP ?? 5) || 5;
+/** 2026-12-05：慢响应阈值，超过就扣分（配合 weighted 降权）。 */
+const SLOW_MS = Number(process.env.VISION_SLOW_MS ?? 15000) || 15000;
 /** 超时一次扣多少（比普通失败更狠）。 */
 const TIMEOUT_PENALTY = Number(process.env.VISION_TIMEOUT_PENALTY ?? 25) || 25;
 /** 普通失败一次扣多少。 */
@@ -395,6 +445,7 @@ function loadTargets() {
       base: String(s.api_base).replace(/\/$/, ""),
       model: p.model ?? id,
       key: keys[0] ?? "",
+      proto: protoOf(id),
       cooldownUntil: 0,
       okCount: 0,
       failCount: 0,
@@ -509,14 +560,112 @@ function usable(payload) {
 }
 
 /** 依次尝试：从游标开始，跳过冷却中的，失败换下一个 */
-async function tryOne(t, bodyObj, signal) {
-  const upstream = await fetch(t.base + "/chat/completions", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: "Bearer " + t.key,
+// ── Anthropic 协议转换（2026-11-21 新增）─────────────────────
+//
+// 识图场景的特殊点：消息里带 image_url（data:image/...;base64,xxx），
+// 要转成 Anthropic 的 { type: "image", source: { type: "base64", media_type, data } }。
+
+/** 解析 data URL，拆出 media_type 和 base64 内容。 */
+function parseDataUrl(url) {
+  if (typeof url !== "string") return null;
+  const m = /^data:([^;,]+);base64,(.+)$/s.exec(url);
+  if (!m) return null;
+  return { mediaType: m[1], data: m[2], };
+}
+
+/** OpenAI 的 content 数组 → Anthropic 的 content blocks。 */
+function toAnthropicParts(content) {
+  if (typeof content === "string") return [{ type: "text", text: content }];
+  if (!Array.isArray(content)) return [];
+  const out = [];
+  for (const part of content) {
+    if (!part || typeof part !== "object") continue;
+    if (part.type === "text") {
+      out.push({ type: "text", text: part.text ?? "" });
+    } else if (part.type === "image_url") {
+      const parsed = parseDataUrl(part.image_url?.url);
+      if (parsed) {
+        out.push({
+          type: "image",
+          source: { type: "base64", media_type: parsed.mediaType, data: parsed.data },
+        });
+      }
+    }
+  }
+  return out;
+}
+
+/** OpenAI 请求体 → Anthropic 请求体。 */
+function toAnthropicRequest(bodyObj, model) {
+  let system = "";
+  const messages = [];
+  for (const m of bodyObj.messages ?? []) {
+    if (!m || typeof m !== "object") continue;
+    if (m.role === "system") {
+      system += (system ? "\n\n" : "") + (typeof m.content === "string" ? m.content : "");
+      continue;
+    }
+    const parts = toAnthropicParts(m.content);
+    if (parts.length === 0) continue;
+    messages.push({ role: m.role === "assistant" ? "assistant" : "user", content: parts });
+  }
+  // Anthropic 要求首条是 user
+  while (messages.length && messages[0].role !== "user") messages.shift();
+  const body = {
+    model,
+    max_tokens: bodyObj.max_tokens || bodyObj.max_completion_tokens || 8192,
+    messages,
+  };
+  if (system) body.system = system;
+  if (bodyObj.temperature != null) body.temperature = bodyObj.temperature;
+  if (bodyObj.top_p != null) body.top_p = bodyObj.top_p;
+  return body;
+}
+
+/** Anthropic 响应 → OpenAI 响应。 */
+function fromAnthropicResponse(anth, requestedModel) {
+  const blocks = Array.isArray(anth?.content) ? anth.content : [];
+  let text = "";
+  for (const b of blocks) {
+    if (b.type === "thinking") continue;   // 丢弃思考过程
+    if (b.type === "text") text += b.text ?? "";
+  }
+  let finish = "stop";
+  if (anth?.stop_reason === "max_tokens") finish = "length";
+  return {
+    id: anth?.id ?? "",
+    object: "chat.completion",
+    created: Math.floor(Date.now() / 1000),
+    model: requestedModel,
+    choices: [{ index: 0, message: { role: "assistant", content: text }, finish_reason: finish }],
+    usage: {
+      prompt_tokens: anth?.usage?.input_tokens ?? 0,
+      completion_tokens: anth?.usage?.output_tokens ?? 0,
+      total_tokens: (anth?.usage?.input_tokens ?? 0) + (anth?.usage?.output_tokens ?? 0),
     },
-    body: JSON.stringify({ ...bodyObj, model: t.model }),
+  };
+}
+
+async function tryOne(t, bodyObj, signal) {
+  const useAnth = t.proto === "anthropic";
+  const url = t.base + (useAnth ? "/messages" : "/chat/completions");
+
+  const headers = { "Content-Type": "application/json" };
+  let body;
+  if (useAnth) {
+    body = toAnthropicRequest(bodyObj, t.model);
+    headers["x-api-key"] = t.key;
+    headers["anthropic-version"] = "2023-06-01";
+    headers.Authorization = "Bearer " + t.key;   // 兼容：某些网关只认这个
+  } else {
+    body = { ...bodyObj, model: t.model };
+    headers.Authorization = "Bearer " + t.key;
+  }
+
+  const upstream = await fetch(url, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(body),
     signal,
   });
 
@@ -527,11 +676,45 @@ async function tryOne(t, bodyObj, signal) {
 
   const text = await upstream.text();
   let payload;
-  try {
-    payload = JSON.parse(text);
-  } catch {
-    return { ok: false, rateLimited: false, status: 200, detail: "bad json: " + text.slice(0, 200) };
+  // 🆕 2026-11-21：上游限流/审核时可能返回 SSE（data: {...}），先试 SSE 再试 JSON
+  const _sseText = (() => {
+    if (text.indexOf("data:") < 0) return null;
+    for (const line of text.split(/\r?\n/)) {
+      const s = line.trim();
+      if (!s.startsWith("data:")) continue;
+      const json = s.slice(5).trim();
+      if (!json || json === "[DONE]") continue;
+      return json;
+    }
+    return null;
+  })();
+
+  if (_sseText) {
+    try {
+      payload = JSON.parse(_sseText);
+      if (payload && payload.error) {
+        const msg = String(payload.error.message || "");
+        const code = String(payload.error.code || payload.error.type || "");
+        const isContentCheck = /content_check|sensitive/i.test(code + msg);
+        console.error("[vision-shim][SSE-ERROR] " + t.id + " " + code + ": " + msg.slice(0, 100));
+        return {
+          ok: false, rateLimited: false, contentRejected: isContentCheck, status: 200,
+          detail: (isContentCheck ? "content check rejected: " : "sse error: ") + msg.slice(0, 150),
+        };
+      }
+    } catch {
+      payload = undefined;
+    }
   }
+
+  if (payload === undefined) {
+    try {
+      payload = JSON.parse(text);
+    } catch {
+      return { ok: false, rateLimited: false, status: 200, detail: "bad json: " + text.slice(0, 200) };
+    }
+  }
+  if (useAnth) payload = fromAnthropicResponse(payload, t.model);
   if (!usable(payload)) {
     return { ok: false, rateLimited: false, status: 200, detail: "empty content" };
   }
@@ -539,8 +722,183 @@ async function tryOne(t, bodyObj, signal) {
 }
 
 const MAX_IMAGE_BASE64_BYTES = Number(process.env.VISION_MAX_IMAGE_B64 ?? 4_000_000);
+// 2026-12-07：压缩目标带上限（默认比上限低 15%，留余量）
+const COMPRESS_TARGET_BYTES = Math.floor(
+  MAX_IMAGE_BASE64_BYTES * (Number(process.env.VISION_COMPRESS_RATIO ?? 0.85) || 0.85),
+);
+// 2026-12-07：ffmpeg 路径（可用环境变量覆盖）
+const FFMPEG_BIN = process.env.FFMPEG_BIN || "ffmpeg";
 
-/** 检查 messages 里的 data:base64 图片，超限时返回原因字符串。 */
+/**
+ * 2026-12-07：真正压缩 base64 图片。
+ * 原实现只检查不压缩，函数名 shrinkOversizedImages 名不副实，
+ * 导致 4MB 以上的图直接 413 失败（实测 9 次失败全是这个原因）。
+ *
+ * 策略：ffmpeg 逐步降质 + 缩放，直到 base64 长度低于目标值。
+ * 失败时返回 null（调用方按原逻辑报错）。
+ */
+function compressBase64Image(dataUrl, targetLen) {
+  try {
+    const comma = dataUrl.indexOf(",");
+    if (comma < 0) return null;
+    const header = dataUrl.slice(0, comma + 1);
+    const b64 = dataUrl.slice(comma + 1);
+    const buf = Buffer.from(b64, "base64");
+    if (buf.length === 0) return null;
+
+    // 依次尝试：质量递减 + 尺寸递减
+    const plans = [
+      { q: "4", scale: "iw*0.8:ih*0.8" },
+      { q: "6", scale: "iw*0.65:ih*0.65" },
+      { q: "8", scale: "iw*0.5:ih*0.5" },
+      { q: "10", scale: "iw*0.35:ih*0.35" },
+      { q: "12", scale: "iw*0.25:ih*0.25" },
+    ];
+
+    // 2026-12-07：PNG 透明底直接转 JPEG 会变黑底，先铺白底。
+    // 实测：RGBA PNG → JPEG 后四角像素 (0,0,0)，识别会误判为深色图。
+    // 用 ffmpeg 的 pad + color 输出白底（只在原图有 alpha 时需要）。
+    const alphaFixFilter = "scale=trunc(iw*(SCALE)):trunc(ih*(SCALE)),pad=iw:ih:0:0:white";
+
+    // 2026-12-07：GIF 动图默认只取第一帧，可能丢掉关键信息。
+    // 这里取中间帧（更有代表性），用 -ss 定位。
+    let gifSeek = "";
+
+    // 2026-12-07：按 mime 决定临时文件扩展名。
+    // ffmpeg 对无扩展名/未知扩展名的嗅探不可靠，实测 .img 会导致 GIF 处理失败。
+    const _mimeMatch = /data:([^;]+);base64,/.exec(dataUrl);
+    const _mime = (_mimeMatch && _mimeMatch[1]) || "image/jpeg";
+    const _extMap = {
+      "image/jpeg": ".jpg", "image/jpg": ".jpg", "image/png": ".png",
+      "image/gif": ".gif", "image/webp": ".webp", "image/bmp": ".bmp",
+    };
+    const _inExt = _extMap[_mime.toLowerCase()] || ".jpg";
+    const tmpIn = join(tmpdir(), "vshim_in_" + randomUUID() + _inExt);
+    const tmpOut = join(tmpdir(), "vshim_out_" + randomUUID() + ".jpg");
+    try {
+      writeFileSync(tmpIn, buf);
+
+      // 2026-12-07：探测原图是否带 alpha（PNG/WebP 常见）以及是否动图。
+      // - 带 alpha → 必须先铺白底，否则 JPEG 变黑底
+      // - 动图 → 取中间帧更有代表性（默认只取第一帧可能丢关键信息）
+      let needsAlphaFix = false;
+      let isAnimated = false;
+      // 2026-12-07：用 -i 直接读 stderr 拿元信息。
+      // 原来用 "-f null -" 会把 stderr 吞掉，probeText 永远为空，
+      // 导致 needsAlphaFix / isAnimated 全部判定失败（实测确认）。
+      let probeText = "";
+      try {
+        const probe = execFileSync(
+          FFMPEG_BIN,
+          ["-hide_banner", "-i", tmpIn],
+          { timeout: 15000, stdio: ["ignore", "ignore", "pipe"] },
+        );
+        probeText = String(probe || "");
+      } catch (probeErr) {
+        // ffmpeg -i 无输出文件时必然非零退出，信息在 stderr
+        probeText = String((probeErr && (probeErr.stderr || probeErr.message)) || "");
+      }
+      if (/Video:\s+\w+.*\(.*a\)/.test(probeText) || /alpha_mode|yuva|rgba|bgra/i.test(probeText)) {
+        needsAlphaFix = true;
+      }
+      // 动图判定：出现 "Duration:" 且不是静态图常见的单帧提示；用 -vf 数帧太慢，这里看 codec/mime 更直接
+      if (_mime.toLowerCase() === "image/gif" || /gif/i.test(probeText)) {
+        isAnimated = true;
+      }
+
+      // 2026-12-07：整体压缩时间上限。小l 指出失败路径（ffmpeg 卡住）
+      // 会每个 plan 卡 20s，5 个最坏 100s，期间整个 Node 进程被同步阻塞。
+      // 这里加 25s 硬上限，超了立刻放弃，不再试后续 plan。
+      const _compressDeadline = Date.now() + 25000;
+
+      for (const plan of plans) {
+        // 2026-12-07：小l 指出边界问题 —— 原来只在 plan 开始前查 deadline，
+        // 单个 execFileSync 的 timeout 是 12s，所以最后一个 plan 仍可能跑到 37s。
+        // 改成动态计算本轮超时：min(12s, 距 deadline 剩余)。
+        const _remainMs = _compressDeadline - Date.now();
+        if (_remainMs <= 0) {
+          console.error(
+            "[vision-shim] compress aborted: exceeded 25s deadline at plan q=" + plan.q,
+          );
+          break;
+        }
+        const _planTimeout = Math.min(12000, _remainMs);
+        try {
+          // 2026-12-07：组装 ffmpeg 参数。三点修复（都经实测）：
+          // 1) 多帧输入（GIF）必须 -frames:v 1，且【不能】加 -f image2
+          //    （image2 是序列输出器，单帧会报 "Cannot write more than one file"）
+          // 2) PNG 透明底转 JPEG 会变黑，需先合成到白色背景
+          //    实测：color源 + overlay 方案四角=白、中心=原色，正确
+          // 3) 动图取 0.5s 处中间帧，比第一帧更有代表性
+          const args = ["-y", "-loglevel", "error"];
+          // 2026-12-07：seek 时间从 0.5 改 0.2。实测 0.6s 的 GIF 用 0.5 会取不到帧
+          // （rc=0 但输出 0 字节）。0.2 对大多数 GIF 都在有效区间内。
+          if (isAnimated) args.push("-ss", "0.2");
+          args.push("-i", tmpIn);
+          args.push("-frames:v", "1");
+          args.push("-q:v", plan.q);
+          if (needsAlphaFix) {
+            // 2026-12-07：白底合成（实测 5 种写法，只有这个对）。
+            // 坑1：color 的 s= 不支持 iw*0.8 表达式（"No option name near ih*0.8"）→ 必须给具体像素
+            // 坑2：color s=1x1 + overlay → 整图缩成 6x6 全白
+            // 坑3：drawbox t=fill → 盖住内容
+            // 坑4：scale2ref 不带具体尺寸 → 输出翻倍
+            // 正确：白源给个足够大的固定像素 + scale2ref 对齐到 fg 尺寸
+            // 2026-12-07：白底合成（实测 5 种写法，只有这个对）。
+            // 关键点：color 的 s= 不能写表达式（会报 No option name），必须给具体像素；
+            // 但 scale2ref=w=iw:h=ih 会把背景强制缩到前景尺寸，
+            // 所以 4096 只是「够大的初始值」，不参与最终尺寸计算。
+            // 已实测 4K(3840)/8K(7680) 原图都按 0.8 正确缩放，不会被裁。
+            // 踩过的坑：
+            //   pad=iw:ih:color=white      → 四角 (0,1,0) 还是黑
+            //   split+pad+overlay          → 同上，无效
+            //   drawbox t=fill             → 盖住内容，中心也变白
+            //   color s=1x1 + overlay      → 整图缩成 6x6 全白
+            args.push(
+              "-filter_complex",
+              "[0:v]scale=" + plan.scale + ",format=rgba[fg];" +
+                "color=c=white:s=4096x4096[bg0];" +
+                "[bg0][fg]scale2ref=w=iw:h=ih[bg][fg2];" +
+                "[bg][fg2]overlay=format=auto,format=yuvj420p",
+            );
+          } else {
+            args.push("-vf", "scale=" + plan.scale);
+          }
+          args.push(tmpOut);   // 不给 -f，让 ffmpeg 按 .jpg 扩展名推断
+
+          execFileSync(FFMPEG_BIN, args, { timeout: _planTimeout, stdio: "ignore" });
+          if (!existsSync(tmpOut)) continue;
+          const out = readFileSync(tmpOut);
+          if (out.length === 0) continue;
+          const outB64 = out.toString("base64");
+          if (outB64.length <= targetLen) {
+            console.log(
+              "[vision-shim] compressed " + b64.length + "B -> " + outB64.length +
+              "B (q=" + plan.q + " scale=" + plan.scale + ")",
+            );
+            // 统一按 JPEG 输出
+            return "data:image/jpeg;base64," + outB64;
+          }
+        } catch {
+          /* 试下一个方案 */
+        }
+      }
+      return null;
+    } finally {
+      try { unlinkSync(tmpIn); } catch {}
+      try { unlinkSync(tmpOut); } catch {}
+    }
+  } catch (e) {
+    console.error("[vision-shim] compress failed: " + (e?.message || e));
+    return null;
+  }
+}
+
+/**
+ * 2026-12-07：检查并就地压缩超限图片。
+ * 返回空串表示全部合规（必要时已就地替换为压缩版）；
+ * 返回非空字符串表示无法压缩到合规，调用方应报错。
+ */
 function shrinkOversizedImages(bodyObj, limit) {
   const msgs = Array.isArray(bodyObj.messages) ? bodyObj.messages : [];
   for (const m of msgs) {
@@ -548,12 +906,18 @@ function shrinkOversizedImages(bodyObj, limit) {
     for (const part of m.content) {
       const url = part?.image_url?.url;
       if (typeof url !== "string" || !url.startsWith("data:")) continue;
-      if (url.length > limit) {
-        return (
-          "image base64 " + url.length + "B exceeds limit " + limit + "B," +
-          " please compress (set VISION_MAX_IMAGE_B64 to override)"
-        );
+      if (url.length <= limit) continue;
+
+      // 超限：先尝试压缩
+      const compressed = compressBase64Image(url, COMPRESS_TARGET_BYTES);
+      if (compressed && compressed.length <= limit) {
+        part.image_url.url = compressed;
+        continue;
       }
+      return (
+        "image base64 " + url.length + "B exceeds limit " + limit + "B" +
+        " (compression failed; try smaller image or set VISION_MAX_IMAGE_B64)"
+      );
     }
   }
   return "";
@@ -595,7 +959,23 @@ async function handleChat(req, res) {
 
   // 按策略生成尝试顺序
   let order;
-  if (STRATEGY === "roundrobin") {
+  if (STRATEGY === "weighted") {
+    // 2026-12-04：从 llm-pool 移植。按健康分加权随机，分高更容易排前面但不绝对。
+    order = targets
+      .map((t) => {
+        const base = Math.pow(Math.max(1, t.score), 1);
+        const mul = DEPRIORITIZED.has(t.id) ? DEPRIORITY_FACTOR : 1;
+        return { t, k: base * mul * Math.random() };
+      })
+      .sort((a, b) => b.k - a.k)
+      .map((x) => x.t);
+    // 兜底模型强制排末尾
+    if (DEPRIORITIZED.size > 0) {
+      const normal = order.filter((t) => !DEPRIORITIZED.has(t.id));
+      const backstop = order.filter((t) => DEPRIORITIZED.has(t.id));
+      order = [...normal, ...backstop];
+    }
+  } else if (STRATEGY === "roundrobin") {
     order = [];
     for (let i = 0; i < n; i += 1) order.push(targets[(cursor + i) % n]);
   } else if (AUTO_TUNE) {
@@ -609,13 +989,29 @@ async function handleChat(req, res) {
     order = targets.slice().sort((a, b) => a.baseRank - b.baseRank);
   }
 
+  // 2026-12-04：兜底模型强制排到末尾，其他全部失败才轮到
+  if (DEPRIORITIZED.size > 0) {
+    const normal = order.filter((t) => !DEPRIORITIZED.has(t.id));
+    const backstop = order.filter((t) => DEPRIORITIZED.has(t.id));
+    if (backstop.length > 0) {
+      order = [...normal, ...backstop];
+    }
+  }
+
   const failures = [];
   const budgetStart = Date.now();
   let tried = 0;
   for (const t of order) {
     if (t.cooldownUntil > now) {
-      failures.push(t.id + ": cooldown");
-      continue;
+      // 2026-12-05：全池冷却时强制重试最后一个（冷却只是软惩罚，不该让视觉全哑）
+      const allCooling = order.length > 0 && order.every((x) => x.cooldownUntil > now);
+      const isLast = order[order.length - 1] === t;
+      if (!allCooling || !isLast) {
+        failures.push(t.id + ": cooldown");
+        continue;
+      }
+      console.error("[vision-shim] 全池冷却，强制重试最后目标: " + t.id);
+      t.cooldownUntil = 0;
     }
     // 动态预算：剩余时间 / 剩余未尝试目标数，夹在 [MIN, MAX]
     const remainingMs = CALLER_BUDGET_MS - (Date.now() - budgetStart);
@@ -674,9 +1070,18 @@ async function handleChat(req, res) {
       t.timeoutStreak = 0;
       t.cooldownUntil = 0;
       if (AUTO_TUNE) {
-        t.score = clampScore(t.score + RECOVER_STEP);
+        // 2026-12-04：成功也看耗时 —— 慢模型扣分，让 weighted 少选它
+        // 超过 SLOW_MS 视为慢，按超出比例扣 1~15 分
+        const slowPenalty = ms > SLOW_MS
+          ? Math.min(15, Math.max(1, Math.round((ms - SLOW_MS) / 5000)))
+          : 0;
+        const delta = slowPenalty > 0 ? -slowPenalty : RECOVER_STEP;
+        t.score = clampScore(t.score + delta);
         saveHealth(Object.fromEntries(targets.map((x) => [x.id, x.score])));
-        console.error("[vision-shim] " + t.id + " 健康分 +" + RECOVER_STEP + " → " + t.score);
+        console.error(
+          "[vision-shim] " + t.id + " 健康分 " + (delta > 0 ? "+" : "") + delta +
+          " → " + t.score + (slowPenalty > 0 ? "（慢 " + ms + "ms）" : ""),
+        );
       }
       if (STRATEGY === "roundrobin") {
         cursor = (targets.indexOf(t) + 1) % n;
@@ -706,6 +1111,18 @@ async function handleChat(req, res) {
     if (isTimeout) t.timeoutStreak += 1;
     else t.timeoutStreak = 0;
 
+    // 内容审核拒绝不怪模型（换模型一样被拒），不扣分不冷却。
+    // 判定逻辑在私有适配层，没有就当作普通失败。
+    const _isContentRejected = PRIV?.isContentRejected
+      ? PRIV.isContentRejected(r, detail)
+      : false;
+
+    if (_isContentRejected) {
+      failures.push(t.id + " content_check_rejected");
+      console.error("[vision-shim] " + t.id + " 内容审核拒绝（不扣分）: " + detail.slice(0, 100));
+      continue;
+    }
+
     t.cooldownUntil = Date.now() + (r.rateLimited ? COOLDOWN_RATE_LIMIT : COOLDOWN_OTHER);
 
     if (AUTO_TUNE) {
@@ -720,6 +1137,30 @@ async function handleChat(req, res) {
 
     failures.push(t.id + " HTTP" + r.status + " " + detail.slice(0, 120));
     console.error("[vision-shim] " + t.id + " FAIL " + ms + "ms: " + detail.slice(0, 160));
+  }
+
+  // 2026-12-05：最后兜底 —— 全部失败（超时/限流/冷却）后，
+  // 忽略冷却和预算，把所有视觉模型再试一轮，避免整条视觉链路哑掉。
+  console.error("[vision-shim] 全失败兜底：忽略冷却，重试全部 " + order.length + " 个视觉模型");
+  for (const t of order) {
+    t.cooldownUntil = 0;
+    const _t0 = Date.now();
+    let _r;
+    try {
+      _r = await tryOne(t, bodyObj, AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]));
+    } catch (e) {
+      _r = { ok: false, rateLimited: false, status: 0, detail: "transport: " + String(e) };
+    }
+    if (_r.ok && _r.payload) {
+      console.error("[vision-shim] 兜底成功: " + t.id + " " + (Date.now() - _t0) + "ms");
+      t.cooldownUntil = 0;
+      const _out = _r.payload;
+      _out.model = VIRTUAL_MODEL;
+      _out._vision_target = t.id;
+      sendJson(res, 200, _out);
+      return;
+    }
+    console.error("[vision-shim] 兜底失败: " + t.id + " " + String(_r.detail || "").slice(0, 100));
   }
 
   sendError(
@@ -964,3 +1405,4 @@ process.on("beforeExit", (code) => {
  *
  * MIT License — 同项目根目录 LICENSE。
  */
+

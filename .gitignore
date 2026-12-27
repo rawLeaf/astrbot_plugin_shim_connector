@@ -28,3 +28,6 @@ shims/**/.trae-vault*
 # Qoder 账号池（含 token）
 shims/.qoder-vault*
 shims/**/.qoder-vault*
+
+# 私有适配层（隐私，不进仓库）
+shims/_private-adapters.mjs

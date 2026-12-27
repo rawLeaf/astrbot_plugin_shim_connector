@@ -408,7 +408,7 @@ class ShimConnector(Star):
         """
         section = self.config.get("llm_pool", {}) if isinstance(self.config, dict) else {}
         raw = str(section.get("strategy") or "priority").strip().lower()
-        return raw if raw in ("priority", "roundrobin") else "priority"
+        return raw if raw in ("priority", "roundrobin", "weighted") else "priority"
 
     def _pool_priority(self) -> list[str]:
         """llm_pool 的优先级列表（靠前的先用）。
@@ -451,6 +451,76 @@ class ShimConnector(Star):
             out[k] = v
         return out
 
+    def _vision_proto_map(self) -> dict[str, str]:
+        """vision 池每个目标该用哪种协议（2026-11-21 新增）。
+
+        实测 Sage-S2.1-Flash 识图：OpenAI Chat 13.2s → Anthropic 5.7s。
+        但 Agents-A1 / Sage-A1.5 在 OpenAI 下更快或持平，所以必须逐目标配置。
+
+        注意：识图场景与文本场景的结论**可能相反**。
+        例如 intern-s2 在识图（无 tools）时 OpenAI 更快，
+        但文本 + tools 时 Anthropic 更快（2331ms → 1607ms）。
+        两个池的 proto_map 要分别测、分别配。
+
+        配置格式（插件配置 vision.proto_map）：
+            "intern_source/Sage-S2.1-Flash=anthropic"
+
+        Returns:
+            {"intern_source/Sage-S2.1-Flash": "anthropic", ...}；空配置返回 {}
+        """
+        section = self.config.get("vision", {}) if isinstance(self.config, dict) else {}
+        raw = section.get("proto_map") or ""
+        if not isinstance(raw, str) or not raw.strip():
+            return {}
+        out: dict[str, str] = {}
+        for item in raw.split(","):
+            item = item.strip()
+            if not item or "=" not in item:
+                continue
+            k, v = item.split("=", 1)
+            k = k.strip()
+            v = v.strip().lower()
+            if not k or v not in ("openai", "anthropic"):
+                continue
+            out[k] = v
+        return out
+    def _pool_deprioritize(self) -> list[str]:
+        """llm_pool 的兜底模型名单：列入的目标只在其他全部失败后才用。
+
+        2026-12-04：用于收费模型（如 sf/step-5）——少用，只兜底。
+
+        Returns:
+            模型 id 列表，空列表表示不启用。
+        """
+        section = self.config.get("llm_pool", {}) if isinstance(self.config, dict) else {}
+        raw = section.get("deprioritize")
+        if not raw:
+            return []
+        if isinstance(raw, str):
+            items = [x.strip() for x in raw.split(",")]
+        elif isinstance(raw, (list, tuple)):
+            items = [str(x).strip() for x in raw]
+        else:
+            return []
+        return [x for x in items if x]
+
+    def _vision_deprioritize(self) -> list[str]:
+        """vision 的兜底模型名单：列入的目标只在其他全部失败后才用。
+
+        2026-12-04：用于收费模型（如 sf/step-5）——少用，只兜底。
+        """
+        section = self.config.get("vision", {}) if isinstance(self.config, dict) else {}
+        raw = section.get("deprioritize")
+        if not raw:
+            return []
+        if isinstance(raw, str):
+            items = [x.strip() for x in raw.split(",")]
+        elif isinstance(raw, (list, tuple)):
+            items = [str(x).strip() for x in raw]
+        else:
+            return []
+        return [x for x in items if x]
+
     def _pool_fail_threshold(self) -> int:
         """llm_pool 的降级阈值：连续失败几次就排到最后。
 
@@ -476,7 +546,7 @@ class ShimConnector(Star):
         """
         section = self.config.get("vision", {}) if isinstance(self.config, dict) else {}
         raw = str(section.get("strategy") or "priority").strip().lower()
-        return raw if raw in ("priority", "roundrobin") else "priority"
+        return raw if raw in ("priority", "roundrobin", "weighted") else "priority"
 
     def _vision_priority(self) -> list[str]:
         """vision 的优先级列表（靠前的先用）。
@@ -777,6 +847,7 @@ class ShimConnector(Star):
             if port_changed:
                 old_pid = await self._pid_listening_on_async(prev_port)
                 if old_pid is not None:
+                    self._intentional_stops().add(name)   # 主动停止
                     await self._kill_pid_async(old_pid)
                     logger.info(
                         f"[shim_connector] {name} 端口 {prev_port} → {port}，"
@@ -1281,6 +1352,7 @@ class ShimConnector(Star):
         pid = await self._pid_listening_on_async(port)
         if pid is None:
             return False
+        self._intentional_stops().add(name)   # 主动停止
         if await self._kill_pid_async(pid):
             logger.info(f"[shim_connector] 已按端口停止 {name}（:{port} pid={pid}）")
             return True
@@ -1321,6 +1393,8 @@ class ShimConnector(Star):
 
     def _stop_shim(self, name: str, proc: subprocess.Popen) -> None:
         """停一个 shim 进程（只影响这一个）。"""
+        # 标记为「主动停止」，退出监控据此降级为 INFO
+        self._intentional_stops().add(name)
         # 先解除钉住
         try:
             while proc in self._proc_keepalive:
@@ -1342,12 +1416,30 @@ class ShimConnector(Star):
             logger.info(f"[shim_connector] 已停止 {name}")
         except Exception as exc:  # noqa: BLE001
             logger.error(f"[shim_connector] 停止 {name} 失败: {exc}")
+        finally:
+            # 2026-11-22：如果进程没真死，清掉「主动停止」标记，
+            # 否则下次它真的崩溃时会被误判成 INFO，掩盖真问题。
+            if proc.poll() is None:
+                self._intentional_stops().discard(name)
 
     def _disabled_names(self) -> set[str]:
         """记录被 WebUI 临时停用的 shim（重启后失效）。"""
         if not hasattr(self, "_temp_disabled"):
             self._temp_disabled: set[str] = set()
         return self._temp_disabled
+
+    def _intentional_stops(self) -> set[str]:
+        """记录「本次退出是主动停止」的 shim 名（2026-11-22）。
+
+        退出监控是个独立 task，它只看到 proc.poll() 不为 None，
+        分不清「主动停」和「崩溃」。原来两种情况都打 ERRO，
+        导致 enable=false 关掉一个 shim 时日志里出现红色错误，很误导。
+
+        这里在主动停止前置位，退出监控看到标记就用 INFO 级别。
+        """
+        if not hasattr(self, "_stopping"):
+            self._stopping: set[str] = set()
+        return self._stopping
 
     def _effective_enabled(self, name: str) -> bool:
         """实际是否应启动 = 配置启用 AND 没被临时停用。
@@ -1438,6 +1530,10 @@ class ShimConnector(Star):
             vorder = self._vision_priority()
             if vorder:
                 env["VISION_TARGETS"] = ",".join(vorder)
+            # 2026-12-04：vision 兜底模型（收费），只在其他全部失败后用
+            _vdep = self._vision_deprioritize()
+            if _vdep:
+                env["VISION_DEPRIORITIZE"] = ",".join(_vdep)
             env["VISION_FAIL_THRESHOLD"] = str(self._vision_fail_threshold())
             env["VISION_AUTO_TUNE"] = "1" if self._auto_tune("vision") else "0"
             vp = self._tune_params("vision")
@@ -1445,6 +1541,9 @@ class ShimConnector(Star):
             env["VISION_FAIL_PENALTY"] = str(vp["fail_penalty"])
             env["VISION_RECOVER_STEP"] = str(vp["recover_step"])
             env["VISION_INITIAL_SCORE"] = str(vp["initial_score"])
+            _vproto = self._vision_proto_map()
+            if _vproto:
+                env["VISION_PROTO"] = ",".join(f"{k}={v}" for k, v in _vproto.items())
 
         # llm_pool：文本池，跟随主链 fallback_provider_ids
         #
@@ -1455,6 +1554,10 @@ class ShimConnector(Star):
             order = self._main_chain_fallback() or self._pool_priority()
             if order:
                 env["LLM_POOL_TARGETS"] = ",".join(order)
+            # 2026-12-04：兜底模型（收费）名单，只在其他全部失败后用
+            _dep = self._pool_deprioritize()
+            if _dep:
+                env["LLM_POOL_DEPRIORITIZE"] = ",".join(_dep)
             env["LLM_POOL_FAIL_THRESHOLD"] = str(self._pool_fail_threshold())
             env["LLM_POOL_AUTO_TUNE"] = "1" if self._auto_tune("llm_pool") else "0"
             pp = self._tune_params("llm_pool")
@@ -1554,6 +1657,20 @@ class ShimConnector(Star):
         # 兜底：插件在 <AstrBot>/data/plugins/<name>，往上两级是 data/
         return PLUGIN_DIR.parent.parent / "cmd_config.json"
 
+    @staticmethod
+    def _agent_sec(conf) -> dict:
+        """兼容取 agent 配置段。
+
+        v4.30 把 agent_runner 改名为 agent，这里两边都认。
+        """
+        if not isinstance(conf, dict):
+            return {}
+        sec = conf.get("agent")
+        if isinstance(sec, dict) and sec:
+            return sec
+        sec = conf.get("agent_runner")
+        return sec if isinstance(sec, dict) else {}
+
     def _main_chain_fallback(self) -> list[str]:
         """读 AstrBot 主链的 fallback_provider_ids。
 
@@ -1567,7 +1684,7 @@ class ShimConnector(Star):
                 self._astrbot_config_path().read_text(encoding="utf-8-sig")
             )
             ids = (
-                doc.get("agent_runner", {})
+                self._agent_sec(doc)
                 .get("config", {})
                 .get("model", {})
                 .get("fallback_provider_ids", [])
@@ -1581,7 +1698,7 @@ class ShimConnector(Star):
             conf = self.context.astrbot_config_mgr.default_conf
             if conf is not None:
                 ids = (
-                    conf.get("agent_runner", {})
+                    self._agent_sec(conf)
                     .get("config", {})
                     .get("model", {})
                     .get("fallback_provider_ids", [])
@@ -1603,7 +1720,9 @@ class ShimConnector(Star):
             if conf is None:
                 return False
             model = (
-                conf.setdefault("agent_runner", {})
+                self._agent_sec(conf) or conf.setdefault(
+                    "agent" if "agent" in conf else "agent_runner", {}
+                )
                 .setdefault("config", {})
                 .setdefault("model", {})
             )
@@ -1966,10 +2085,30 @@ class ShimConnector(Star):
                 if code is None:
                     continue
                 tail = self._tail(log_path, 20)
-                logger.error(
-                    f"[shim_connector] {name} 已退出 (code={code}, pid={proc.pid})"
-                    f" —— 日志尾部：\n{tail}"
-                )
+
+                # 2026-11-22：区分「主动停止」和「意外退出」。
+                #
+                # 主动停止（enable=false / 手动 stop / 换端口 / 插件重载）
+                # 是正常行为，用 INFO 就够了 —— 原来一律打 ERRO，
+                # 用户关掉一个 shim 后日志里出现红色错误，很误导。
+                # 只有意外退出（崩溃、被外部杀掉）才值得 ERRO。
+                intentional = name in self._intentional_stops()
+                if intentional:
+                    self._intentional_stops().discard(name)
+                    logger.info(
+                        f"[shim_connector] {name} 已停止 (code={code}, pid={proc.pid})"
+                    )
+                elif code == 0:
+                    # 退出码 0 = 自己正常结束（如父进程守护触发）
+                    logger.info(
+                        f"[shim_connector] {name} 已退出 (code=0, pid={proc.pid})"
+                        f" —— 日志尾部：\n{tail}"
+                    )
+                else:
+                    logger.error(
+                        f"[shim_connector] {name} 意外退出 (code={code}, pid={proc.pid})"
+                        f" —— 日志尾部：\n{tail}"
+                    )
                 return
         except asyncio.CancelledError:
             raise
@@ -2958,8 +3097,8 @@ class ShimConnector(Star):
             cleaned = [str(x).strip() for x in priority if str(x).strip()]
 
             strategy = str(body.get("strategy") or "").strip().lower()
-            if strategy not in ("", "priority", "roundrobin"):
-                raise ValueError("strategy 只能是 priority 或 roundrobin")
+            if strategy not in ("", "priority", "roundrobin", "weighted"):
+                raise ValueError("strategy 只能是 priority / roundrobin / weighted")
 
             section = self.config.setdefault(name, {})
             section["priority"] = cleaned

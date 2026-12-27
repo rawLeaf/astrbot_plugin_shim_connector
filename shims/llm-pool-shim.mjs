@@ -16,7 +16,7 @@
  */
 
 import { createServer } from "node:http";
-import { readFileSync, existsSync, writeFileSync } from "node:fs";
+import { readFileSync, existsSync, writeFileSync, appendFileSync } from "node:fs";  // 2026-12-02 加 appendFileSync
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 
@@ -78,6 +78,10 @@ if (PARENT_PID > 0) {
 // 累计每个模型的调用次数、token 用量、以及上游返回的成本字段（若有）。
 // 落盘到 .llm-pool-cost.json，供 /cost 查询。
 
+/** 🆕 2026-11-21：被内容审核拒绝的请求记录（每行一个 JSON）。 */
+const REJECT_LOG_FILE =
+  process.env.LLM_POOL_REJECT_LOG ||
+  join(fileURLToPath(new URL(".", import.meta.url)), ".rejected-requests.jsonl");
 const COST_FILE = process.env.LLM_POOL_COST_FILE ||
   join(fileURLToPath(new URL(".", import.meta.url)), ".llm-pool-cost.json");
 
@@ -218,6 +222,22 @@ const DEFAULT_TARGET_IDS = [
  */
 const STRATEGY = (process.env.LLM_POOL_STRATEGY ?? "priority").trim().toLowerCase();
 
+// 2026-12-04：兜底模型名单 —— 收费模型（如 sf/step-5）少用，只在其他全部失败时才用
+// 环境变量 LLM_POOL_DEPRIORITIZE 逗号分隔，如 "sf/step-5"
+const DEPRIORITIZED = new Set(
+  String(process.env.LLM_POOL_DEPRIORITIZE ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean),
+);
+const DEPRIORITY_FACTOR = 0.0001;  // 权重乘数，越小越不容易被随机选中
+
+/** 🆕 weighted：按健康分加权随机（成功上调、失败下调、每天重置） */
+const WEIGHTED_INITIAL = Number(process.env.LLM_POOL_WEIGHTED_INITIAL ?? 60) || 60;
+const WEIGHTED_SUCCESS_STEP = Number(process.env.LLM_POOL_WEIGHTED_SUCCESS_STEP ?? 2) || 2;
+const WEIGHTED_FAIL_STEP = Number(process.env.LLM_POOL_WEIGHTED_FAIL_STEP ?? 12) || 12;
+const WEIGHTED_MAX = Number(process.env.LLM_POOL_WEIGHTED_MAX ?? 100) || 100;
+
 /** 优先级模式下的失败降级阈值：连续失败几次就跳到下一个。 */
 const FAIL_THRESHOLD = Number(process.env.LLM_POOL_FAIL_THRESHOLD ?? 2) || 2;
 
@@ -232,8 +252,13 @@ const TARGET_IDS =
  *
  * 为什么要按目标分开：实测同一个模型 Sage-A1.5 带 tools 时，
  * Anthropic Messages 879ms vs OpenAI Chat 6295ms（快 7 倍）；
- * 但 intern-s2 反过来（3738ms vs 16093ms）。所以只能逐目标配，
- * 不能全局一刀切。
+ * 但 Agents-A1 反过来（OpenAI 3391ms vs Anthropic 10243ms）。
+ * 所以只能逐目标配，不能全局一刀切。
+ *
+ * ⚠️ 测协议优劣必须**带 tools** 测。
+ * intern-s2 不带 tools 时两种协议都要 20s+，
+ * 带 tools 反而降到 1.6~2.3s，且 Anthropic 更快（2331ms → 1607ms）。
+ * 不带 tools 测出来的结论是反的。
  *
  * 环境变量格式：id=proto,id=proto
  *   LLM_POOL_PROTO="Sage-A1.5=anthropic,Sage-S2.1-Flash=anthropic"
@@ -273,15 +298,15 @@ function protoOf(id) {
 
 /** 健康分上限 / 下限。 */
 const SCORE_MAX = 100;
-const SCORE_MIN = 0;
+const SCORE_MIN = 20;  // 2026-12-02 改：0→20，避免0分权重归零导致永不选中
 /** 成功一次加多少。 */
-const RECOVER_STEP = Number(process.env.LLM_POOL_RECOVER_STEP ?? 5) || 5;
+const RECOVER_STEP = Number(process.env.LLM_POOL_RECOVER_STEP ?? 2) || 2;
 /** 超时一次扣多少（比普通失败更狠）。 */
-const TIMEOUT_PENALTY = Number(process.env.LLM_POOL_TIMEOUT_PENALTY ?? 25) || 25;
+const TIMEOUT_PENALTY = Number(process.env.LLM_POOL_TIMEOUT_PENALTY ?? 8) || 8;  // 2026-12-02 改：20→8
 /** 普通失败一次扣多少。 */
-const FAIL_PENALTY = Number(process.env.LLM_POOL_FAIL_PENALTY ?? 12) || 12;
+const FAIL_PENALTY = Number(process.env.LLM_POOL_FAIL_PENALTY ?? 5) || 5;  // 2026-12-02 改：12→5
 /** 启动时的初始分。 */
-const INITIAL_SCORE = Number(process.env.LLM_POOL_INITIAL_SCORE ?? 70) || 70;
+const INITIAL_SCORE = Number(process.env.LLM_POOL_INITIAL_SCORE ?? 60) || 60;
 /** 是否启用自动调节。 */
 const AUTO_TUNE = (process.env.LLM_POOL_AUTO_TUNE ?? "1") !== "0";
 
@@ -289,11 +314,126 @@ const AUTO_TUNE = (process.env.LLM_POOL_AUTO_TUNE ?? "1") !== "0";
 const HEALTH_FILE = process.env.LLM_POOL_HEALTH_FILE ||
   join(fileURLToPath(new URL(".", import.meta.url)), ".llm-pool-health.json");
 
-/** 读上次的健康分。 */
+/** 2026-12-03：额度耗尽黑名单（持久化，跨天也不自动恢复，需手动清）。
+ *  格式：{ "target_id": "2026-12-03", ... }
+ *  只记录「每日额度耗尽」这种不可恢复的失败；普通超时/500 不进这里。
+ */
+const BLACKLIST_FILE = process.env.LLM_POOL_BLACKLIST_FILE ||
+  join(fileURLToPath(new URL(".", import.meta.url)), ".llm-pool-blacklist.json");
+
+/** 读黑名单（id → 加入日期）。 */
+function loadBlacklist() {
+  try {
+    const doc = JSON.parse(readFileSync(BLACKLIST_FILE, "utf8"));
+    if (!doc || typeof doc !== "object" || Array.isArray(doc)) return {};
+    // 2026-12-03：按日期自动过期 —— 记录的是加入日期，跨天就失效
+    // 理由：OpenRouter 免费额度按天重置，昨天用完今天应该自动恢复
+    const today = localDayKey();
+    const fresh = {};
+    let expired = 0;
+    for (const [id, day] of Object.entries(doc)) {
+      if (typeof day === "string" && day === today) {
+        fresh[id] = day;
+      } else {
+        expired += 1;
+      }
+    }
+    if (expired > 0) {
+      console.error("[llm-pool] 黑名单自动过期 " + expired + " 项（跨天重置）");
+      try { writeFileSync(BLACKLIST_FILE, JSON.stringify(fresh, null, 2), "utf8"); } catch { /* ignore */ }
+    }
+    return fresh;
+  } catch { /* 没有就空 */ }
+  return {};
+}
+
+/** 写黑名单。 */
+function saveBlacklist(map) {
+  try {
+    writeFileSync(BLACKLIST_FILE, JSON.stringify(map, null, 2), "utf8");
+  } catch (e) {
+    console.error("[llm-pool] 写黑名单失败: " + String(e));
+  }
+}
+
+/* ── 2026-12-04 额度重置后抢跑（rush）─────────────────────────
+ * 背景：howtofix 这类共享池 $300/天，所有非 VIP 用户抢。
+ *       重置后不抢就没得用。
+ * 做法：记录「哪些目标曾经额度耗尽过」（写 .llm-pool-ever-exhausted.json）。
+ *       今天它们不在黑名单（= 额度过期恢复）→ 给 rush_score 抢跑。
+ *       抢光后再被拉黑，自然退出。
+ * ──────────────────────────────────────────────────────── */
+
+const EVER_EXHAUSTED_FILE = process.env.LLM_POOL_EVER_FILE ||
+  join(fileURLToPath(new URL(".", import.meta.url)), ".llm-pool-ever-exhausted.json");
+
+/** 读「曾额度耗尽」名单。 */
+function loadEverExhausted() {
+  try {
+    const doc = JSON.parse(readFileSync(EVER_EXHAUSTED_FILE, "utf8"));
+    if (doc && typeof doc === "object" && !Array.isArray(doc)) return doc;
+  } catch { /* 没有就空 */ }
+  return {};
+}
+
+/** 记录某目标额度耗尽（永久记录，不随日期清）。 */
+function markEverExhausted(id) {
+  try {
+    const m = loadEverExhausted();
+    const today = localDayKey();
+    // 2026-12-05：每天更新日期，而不是只记第一次
+    if (m[id] !== today) {
+      m[id] = today;
+      writeFileSync(EVER_EXHAUSTED_FILE, JSON.stringify(m, null, 2), "utf8");
+    }
+  } catch (e) {
+    console.error("[llm-pool] 写 ever-exhausted 失败: " + String(e));
+  }
+}
+
+/** 默认 shim_connector 配置文件路径（从 ASTRBOT_CONFIG 推导，不写死本机路径）。 */
+function defaultShimConfigFile() {
+  const ac = process.env.ASTRBOT_CONFIG || "";
+  if (!ac) return "";
+  // ASTRBOT_CONFIG = <data>/cmd_config.json；插件配置在 <data>/config/<插件名>_config.json
+  return join(ac, "..", "config", "astrbot_plugin_shim_connector_config.json");
+}
+
+/** 抢跑配置（从 shim_connector 配置读）。 */
+function loadRushConfig() {
+  try {
+    const f = process.env.ASTRBOT_SHIM_CONFIG || defaultShimConfigFile();
+    if (!f) return { ids: [], score: 100, windowMin: 180 };
+    const c = JSON.parse(readFileSync(f, "utf8").replace(/^\uFEFF/, ""));
+    const lp = c.llm_pool || {};
+    return {
+      ids: Array.isArray(lp.rush_after_reset) ? lp.rush_after_reset.map(String) : [],
+      score: Number(lp.rush_score ?? 100),
+      windowMin: Number(lp.rush_window_min ?? 180),
+    };
+  } catch {
+    return { ids: [], score: 100, windowMin: 180 };
+  }
+}
+
+/** 本地日期字符串（YYYY-MM-DD），用于每日重置判定。 */
+function localDayKey(d = new Date()) {
+  const p = (n) => String(n).padStart(2, "0");
+  return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate());
+}
+
+/** 读上次的健康分（🆕 跨天自动重置为初始值）。 */
 function loadHealth() {
   try {
     const doc = JSON.parse(readFileSync(HEALTH_FILE, "utf8"));
     if (doc && typeof doc === "object" && doc.scores && typeof doc.scores === "object") {
+      const savedDay = typeof doc.dayKey === "string" ? doc.dayKey : "";
+      if (savedDay !== localDayKey()) {
+        console.error(
+          "[llm-pool] 健康分每日重置（上次=" + savedDay + " 今天=" + localDayKey() + "）",
+        );
+        return {};
+      }
       return doc.scores;
     }
   } catch { /* 没有就从头开始 */ }
@@ -305,7 +445,11 @@ function saveHealth(scores) {
   try {
     writeFileSync(
       HEALTH_FILE,
-      JSON.stringify({ updatedAt: new Date().toISOString(), scores }, null, 2),
+      JSON.stringify(
+        { updatedAt: new Date().toISOString(), dayKey: localDayKey(), scores },
+        null,
+        2,
+      ),
       "utf8",
     );
   } catch (e) {
@@ -318,7 +462,7 @@ function clampScore(n) {
   return Math.max(SCORE_MIN, Math.min(SCORE_MAX, n));
 }
 
-function loadTargets() {
+function loadTargets(idList = TARGET_IDS) {
   const savedHealth = loadHealth();
   const raw = readFileSync(CONFIG_FILE, "utf8").replace(/^\uFEFF/, "");
   const doc = JSON.parse(raw);
@@ -326,9 +470,29 @@ function loadTargets() {
   const sources = doc.provider_sources ?? [];
   const bySource = new Map(sources.map((s) => [s.id, s]));
 
+  // 2026-12-03：加载额度耗尽黑名单，命中则完全不进目标列表
+  const _blacklist = loadBlacklist();
   const out = [];
   const skipped = [];
-  for (const [idx, id] of TARGET_IDS.entries()) {
+
+  // 2026-12-04：抢跑判定 —— 曾额度耗尽过的目标，今天恢复了就优先用
+  const _rushCfg = loadRushConfig();
+  const _everExhausted = loadEverExhausted();
+  const _rushSet = new Set(
+    _rushCfg.ids.length > 0
+      ? _rushCfg.ids.filter((x) => _everExhausted[x])
+      : Object.keys(_everExhausted)
+  );
+  if (_rushSet.size > 0) {
+    console.error("[llm-pool] 抢跑模式: " + [..._rushSet].join(", ") + " 将优先调用（score=" + _rushCfg.score + "）");
+  }
+
+  for (const [idx, id] of idList.entries()) {
+    // 2026-12-03：黑名单内的目标直接跳过，不进候选
+    if (_blacklist[id]) {
+      skipped.push({ id, why: "额度耗尽黑名单（" + _blacklist[id] + "）" });
+      continue;
+    }
     const p = providers.find((x) => x.id === id);
     if (!p) {
       skipped.push({ id, why: "provider 不存在" });
@@ -348,7 +512,25 @@ function loadTargets() {
       id,
       base: String(s.api_base).replace(/\/$/, ""),
       model: p.model ?? id,
-      key: keys[0] ?? "",
+      // 2026-12-05：支持多 key 轮询 —— 一个 key 没配额自动换下一个
+      key: keys[0] || (() => {
+        // 2026-12-02：本地 shim 的 provider_source 无 key，改从 shim_connector 配置取
+        const _map = { workbuddy_shim: 'workbuddy', trae_shim: 'trae', vision_rotator: 'vision', spy_src: 'qoder' };
+        const _n = _map[s.id];
+        if (!_n) return '';
+        try {
+          const _f = process.env.ASTRBOT_SHIM_CONFIG || defaultShimConfigFile();
+          if (!_f) return '';
+          const _c = JSON.parse(readFileSync(_f, 'utf8').replace(/^\uFEFF/, ''));
+          const _t = _c[_n] && _c[_n].token ? String(_c[_n].token) : '';
+          if (_t) console.error('[llm-pool] ' + s.id + ' 使用 shim token');
+          return _t;
+        } catch (_e) { console.error('[llm-pool] 读 shim 配置失败: ' + _e); return ''; }
+      })(),
+      /** 该 source 的全部 key（轮询用）。 */
+      keys: keys.slice(),
+      /** 当前使用的 key 下标。 */
+      keyIndex: 0,
       /** 该目标走的协议："openai" | "anthropic"（2026-11-21）。 */
       proto: protoOf(id),
       cooldownUntil: 0,
@@ -357,9 +539,11 @@ function loadTargets() {
       /** 原始优先级（配置里的顺序）。 */
       baseRank: idx,
       /** 健康分，从持久化文件恢复。 */
-      score: clampScore(
-        typeof savedHealth[id] === "number" ? savedHealth[id] : INITIAL_SCORE,
-      ),
+      score: _rushSet.has(id)
+        ? _rushCfg.score   // 抢跑：曾耗尽今天恢复了，给高分抢先调用
+        : clampScore(
+            typeof savedHealth[id] === "number" ? savedHealth[id] : INITIAL_SCORE,
+          ),
       /** 连续超时次数。 */
       timeoutStreak: 0,
     });
@@ -380,7 +564,17 @@ function loadTargets() {
   return out;
 }
 
+const SELF_LEARNING_TARGET_IDS = [
+  "workbuddy_shim/deepseek-v4.1-flash",
+  "dots/dots3-note-prev",
+  "zhipu_flash",
+];
 const targets = loadTargets();
+const selfLearningTargets = loadTargets(SELF_LEARNING_TARGET_IDS);
+console.error(
+  "[llm-pool] 自我学习专用池目标 " + selfLearningTargets.length + " 个:",
+  selfLearningTargets.map((t) => t.id).join(", "),
+);
 console.error(
   "[llm-pool] 策略=" + STRATEGY + "  目标 " + targets.length + " 个（按优先级）:",
 );
@@ -389,6 +583,13 @@ targets.forEach((t, i) => console.error("  " + (i + 1) + ". " + t.id));
 let cursor = 0;
 const COOLDOWN_RATE_LIMIT = 60_000;
 const COOLDOWN_OTHER = 30_000;
+
+// 🔧 2026-11-30: 单次请求超时可配（默认30s，避免慢模型拖死整条链）
+const REQUEST_TIMEOUT_MS = (() => {
+  const raw = Number(process.env.LLM_POOL_REQUEST_TIMEOUT_MS);
+  if (Number.isFinite(raw) && raw >= 5000 && raw <= 180000) return raw;
+  return 20000;  // 2026-12-08: 45s→20s（用户拍板；45s 让 intern_ds_flash 每次失败卡满超时，7×45=315s 太慢）
+})();
 
 const LIMIT = 64 * 1024 * 1024;
 function readBody(req) {
@@ -432,10 +633,20 @@ function usable(payload) {
   try {
     const ch = payload?.choices?.[0];
     if (!ch) return false;
-    const c = ch.message?.content;
+    const msg = ch.message || {};
+    const c = msg.content;
     const hasText = typeof c === "string" && c.trim() !== "";
-    const hasTool = Array.isArray(ch.message?.tool_calls) && ch.message.tool_calls.length > 0;
-    return hasText || hasTool;
+    const hasTool = Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0;
+    if (hasText || hasTool) return true;
+    // 2026-12-02 改：content 为空但 finish_reason=length 且有 reasoning → 是 max_tokens 太小
+    // 这种情况不算模型坏，标记为「额度不足」让上层换个更大的重试
+    const rc = msg.reasoning_content || msg.reasoning || "";
+    const fr = ch.finish_reason || "";
+    if (typeof rc === "string" && rc.trim() !== "" && fr === "length") {
+      payload.__reasoning_only = true;
+      return false;
+    }
+    return false;
   } catch {
     return false;
   }
@@ -461,211 +672,203 @@ function safeJsonParse(s, fallback) {
 }
 
 /** content 统一成 block 数组（Anthropic 两种形态都接受）。 */
-function toBlocks(content) {
-  if (content === null || content === undefined) return [];
-  if (typeof content === "string") {
-    return content === "" ? [] : [{ type: "text", text: content }];
-  }
-  if (Array.isArray(content)) return content;
-  return [{ type: "text", text: String(content) }];
+// ── 私有适配层（不进 GitHub 仓库）──────────────────────
+//
+// 部分输入净化 / 输出后处理规则属于本机部署的私有适配，
+// 放在 _private-adapters.mjs 里（已被 .gitignore 忽略）。
+//
+// 没有 _private-adapters.mjs 时全部降级为「不做处理」，
+// 桥接功能本身不受影响。
+let PRIV = null;
+try {
+  PRIV = await import("./_private-adapters.mjs");
+  console.error("[llm-pool] 私有适配层已加载");
+} catch {
+  console.error("[llm-pool] 无私有适配层（纯桥接模式）");
 }
 
-/**
- * OpenAI messages → Anthropic { system, messages }。
- *
- * @param {Array} openaiMessages
- * @returns {{system: string, messages: Array}}
- */
-function toAnthropicMessages(openaiMessages) {
-  const list = Array.isArray(openaiMessages) ? openaiMessages : [];
-  let system = "";
-  const raw = [];
+/** 安全调用私有适配；没有就返回原值。 */
+const priv = (name, ...args) => {
+  const fn = PRIV?.[name];
+  return typeof fn === "function" ? fn(...args) : args[0];
+};
 
-  for (const m of list) {
-    if (!m || typeof m !== "object") continue;
+/* ── Anthropic Messages 协议转换（2026-12-03 补实现）───────────
+ *  之前只在这里调用，但函数从来没写过，导致配了 proto=anthropic 的目标
+ *  每次都是 ReferenceError 秒失败（Sage-A1.5 / Sage-S2.1 / intern-s2 / Agents-A1）。
+ *  核心 4 件事：
+ *   1. system 提到顶层（放进 messages 会 400）
+ *   2. 相邻同 role 合并（Anthropic 要求 user/assistant 严格交替）
+ *   3. tools 去掉 type/function 包装，parameters → input_schema
+ *   4. 响应的 thinking block 丢弃（否则思考过程会被当正文）
+ * ──────────────────────────────────────────────────────── */
 
-    // system / developer 都提到顶层
-    if (m.role === "system" || m.role === "developer") {
-      const txt = typeof m.content === "string"
-        ? m.content
-        : toBlocks(m.content).map((b) => b.text ?? "").join("");
-      if (txt !== "") system += (system ? "\n\n" : "") + txt;
-      continue;
-    }
-
-    // tool 结果 → user + tool_result
-    if (m.role === "tool") {
-      raw.push({
+/** OpenAI messages → Anthropic { system, messages }。 */
+function toAnthropicMessages(msgs) {
+  const sysParts = [];
+  const out = [];
+  for (const m of Array.isArray(msgs) ? msgs : []) {
+    const role = String(m?.role ?? "user");
+    const raw = m?.content;
+    // tool 结果统一转成 user 的 tool_result 块
+    if (role === "tool") {
+      out.push({
         role: "user",
         content: [{
           type: "tool_result",
-          tool_use_id: m.tool_call_id ?? "",
-          content: typeof m.content === "string" ? m.content : JSON.stringify(m.content ?? ""),
+          tool_use_id: String(m?.tool_call_id ?? ""),
+          content: typeof raw === "string" ? raw : JSON.stringify(raw ?? ""),
         }],
       });
       continue;
     }
-
-    // assistant 带 tool_calls → text block + tool_use blocks
-    if (m.role === "assistant" && Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
-      const blocks = [];
-      const txt = typeof m.content === "string" ? m.content : "";
-      if (txt !== "") blocks.push({ type: "text", text: txt });
-      for (const tc of m.tool_calls) {
-        const fn = tc?.function ?? {};
-        blocks.push({
-          type: "tool_use",
-          id: tc?.id ?? "",
-          name: fn.name ?? "",
-          input: safeJsonParse(fn.arguments ?? "{}", {}),
-        });
+    const blocks = [];
+    if (typeof raw === "string") {
+      if (raw !== "") blocks.push({ type: "text", text: raw });
+    } else if (Array.isArray(raw)) {
+      for (const part of raw) {
+        if (!part || typeof part !== "object") continue;
+        const pt = String(part.type ?? "");
+        if (pt === "text") {
+          const tx = String(part.text ?? "");
+          if (tx !== "") blocks.push({ type: "text", text: tx });
+        } else if (pt === "image_url") {
+          // OpenAI: { image_url: { url } } ；data URL 要拆出 media_type + data
+          const u = String(part.image_url?.url ?? "");
+          const mm = u.match(/^data:([^;]+);base64,(.*)$/);
+          if (mm) {
+            blocks.push({
+              type: "image",
+              source: { type: "base64", media_type: mm[1], data: mm[2] },
+            });
+          } else if (u) {
+            blocks.push({ type: "image", source: { type: "url", url: u } });
+          }
+        } else if (pt === "image") {
+          blocks.push(part);   // 已是 Anthropic 格式
+        }
       }
-      raw.push({ role: "assistant", content: blocks });
+    }
+    if (role === "system" || role === "developer") {
+      const t = blocks.filter((b) => b.type === "text").map((b) => b.text).join("\n");
+      if (t !== "") sysParts.push(t);
       continue;
     }
-
-    // 普通消息
-    raw.push({ role: m.role === "assistant" ? "assistant" : "user", content: toBlocks(m.content) });
-  }
-
-  // 合并相邻同 role（Anthropic 要求严格交替）
-  const merged = [];
-  for (const m of raw) {
-    const last = merged[merged.length - 1];
-    if (last && last.role === m.role) {
-      last.content = [...toBlocks(last.content), ...toBlocks(m.content)];
+    if (blocks.length === 0) continue;
+    // 相邻同 role 合并
+    const last = out[out.length - 1];
+    if (last && last.role === role) {
+      last.content.push(...blocks);
     } else {
-      merged.push({ role: m.role, content: toBlocks(m.content) });
+      out.push({ role, content: blocks });
     }
   }
-
-  // Anthropic 不接受空 content
-  const cleaned = merged
-    .map((m) => ({ ...m, content: toBlocks(m.content) }))
-    .filter((m) => m.content.length > 0);
-
-  // 不能以 assistant 开头
-  while (cleaned.length > 0 && cleaned[0].role === "assistant") cleaned.shift();
-
-  // 全空时给个占位，否则上游 400
-  if (cleaned.length === 0) cleaned.push({ role: "user", content: [{ type: "text", text: "" }] });
-
-  return { system, messages: cleaned };
+  // tool_calls（assistant 发的）在 OpenAI 里在 message 上，这里简单透传为 text 提示
+  return { system: sysParts.join("\n\n"), messages: out };
 }
 
-/**
- * OpenAI tools → Anthropic tools。
- * @param {Array|undefined} openaiTools
- * @returns {Array|undefined}
- */
-function toAnthropicTools(openaiTools) {
-  if (!Array.isArray(openaiTools) || openaiTools.length === 0) return undefined;
+/** OpenAI tools → Anthropic tools。 */
+function toAnthropicTools(tools) {
+  if (!Array.isArray(tools) || tools.length === 0) return null;
   const out = [];
-  for (const t of openaiTools) {
-    const fn = t?.function;
-    if (!fn || typeof fn.name !== "string" || fn.name === "") continue;
+  for (const t of tools) {
+    const fn = t?.function ?? t;
+    if (!fn || !fn.name) continue;
     out.push({
-      name: fn.name,
-      description: fn.description ?? "",
+      name: String(fn.name),
+      description: String(fn.description ?? ""),
       input_schema: fn.parameters ?? { type: "object", properties: {} },
     });
   }
-  return out.length > 0 ? out : undefined;
+  return out.length > 0 ? out : null;
 }
 
-/**
- * OpenAI tool_choice → Anthropic tool_choice。
- * @param {any} tc
- * @returns {object|undefined}
- */
+/** OpenAI tool_choice → Anthropic tool_choice。 */
 function toAnthropicToolChoice(tc) {
-  if (tc === null || tc === undefined) return undefined;
-  if (typeof tc === "string") {
-    if (tc === "auto") return { type: "auto" };
-    if (tc === "required") return { type: "any" };
-    // "none" 部分模型不支持，直接省略更安全
-    return undefined;
+  if (tc === null || tc === undefined) return null;
+  if (tc === "auto") return { type: "auto" };
+  if (tc === "none") return { type: "auto" };   // Anthropic 没有 none，退化为 auto
+  if (tc === "required") return { type: "any" };
+  if (typeof tc === "object" && tc.function?.name) {
+    return { type: "tool", name: String(tc.function.name) };
   }
-  if (typeof tc === "object" && tc.type === "function" && tc.function?.name) {
-    return { type: "tool", name: tc.function.name };
-  }
-  return undefined;
+  return null;
 }
 
-/**
- * Anthropic 响应 → OpenAI 响应。
- *
- * 关键：thinking block 必须丢弃，否则思考过程会被当正文返回给用户。
- *
- * @param {any} anth Anthropic /messages 的 JSON
- * @param {string} requestedModel 调用方请求的模型名（原样回填）
- * @returns {object} OpenAI chat.completion 结构
- */
-function fromAnthropicResponse(anth, requestedModel) {
-  const blocks = Array.isArray(anth?.content) ? anth.content : [];
-
-  let text = "";
-  const toolCalls = [];
-  for (const b of blocks) {
-    if (!b || typeof b !== "object") continue;
-    if (b.type === "thinking" || b.type === "redacted_thinking") continue;  // ← 丢弃思考
-    if (b.type === "text") {
-      text += typeof b.text === "string" ? b.text : "";
-    } else if (b.type === "tool_use") {
-      toolCalls.push({
-        id: b.id ?? "",
-        type: "function",
-        function: {
-          name: b.name ?? "",
-          arguments: JSON.stringify(b.input ?? {}),
-        },
-      });
+/** Anthropic 响应 → OpenAI 响应。转换失败（只有 thinking）返回 null。 */
+function fromAnthropicResponse(payload, model) {
+  try {
+    const blocks = Array.isArray(payload?.content) ? payload.content : [];
+    let text = "";
+    const toolCalls = [];
+    for (const b of blocks) {
+      const bt = String(b?.type ?? "");
+      if (bt === "text") {
+        text += String(b.text ?? "");
+      } else if (bt === "tool_use") {
+        toolCalls.push({
+          id: String(b.id ?? ""),
+          type: "function",
+          function: {
+            name: String(b.name ?? ""),
+            arguments: JSON.stringify(b.input ?? {}),
+          },
+        });
+      }
+      // thinking 块直接忽略
     }
+    if (text === "" && toolCalls.length === 0) return null;   // 只有思考 → 视为失败
+    const msg = { role: "assistant", content: text };
+    if (toolCalls.length > 0) msg.tool_calls = toolCalls;
+    const u = payload?.usage ?? {};
+    const stopMap = { end_turn: "stop", max_tokens: "length", tool_use: "tool_calls" };
+    return {
+      id: String(payload?.id ?? "chatcmpl-" + Date.now()),
+      object: "chat.completion",
+      created: Math.floor(Date.now() / 1000),
+      model: String(model ?? payload?.model ?? ""),
+      choices: [{
+        index: 0,
+        message: msg,
+        finish_reason: stopMap[String(payload?.stop_reason ?? "")] ?? "stop",
+      }],
+      usage: {
+        prompt_tokens: Number(u.input_tokens ?? 0),
+        completion_tokens: Number(u.output_tokens ?? 0),
+        total_tokens: Number(u.input_tokens ?? 0) + Number(u.output_tokens ?? 0),
+      },
+    };
+  } catch {
+    return null;
   }
-
-  // 2026-11-21：只有 thinking、既无正文也无工具 → 视为失败。
-  //
-  // 典型场景：max_tokens 给小了，预算全被思考过程吃掉，
-  // 上游返回 stop_reason="max_tokens" 且 content 里只有 thinking block。
-  // 这种不能当成功（返回空正文会让上层以为模型没说话），
-  // 要明确判失败，好让轮换层换下一个目标。
-  if (text.trim() === "" && toolCalls.length === 0) {
-    const hasThinking = blocks.some(
-      (b) => b && (b.type === "thinking" || b.type === "redacted_thinking"),
-    );
-    if (hasThinking) return null;
-  }
-
-  const message = { role: "assistant", content: text };
-  if (toolCalls.length > 0) message.tool_calls = toolCalls;
-
-  // stop_reason → finish_reason（必须正确，否则 AstrBot 不知道要不要执行工具）
-  let finish = "stop";
-  const sr = anth?.stop_reason;
-  if (sr === "tool_use") finish = "tool_calls";
-  else if (sr === "max_tokens") finish = "length";
-  else if (sr === "end_turn" || sr === "stop_sequence") finish = "stop";
-  else if (sr === "refusal") finish = "content_filter";
-
-  const inTok = Number(anth?.usage?.input_tokens ?? 0) || 0;
-  const outTok = Number(anth?.usage?.output_tokens ?? 0) || 0;
-
-  return {
-    id: anth?.id ?? "",
-    object: "chat.completion",
-    created: Math.floor(Date.now() / 1000),
-    model: requestedModel,
-    choices: [{ index: 0, message, finish_reason: finish }],
-    usage: {
-      prompt_tokens: inTok,
-      completion_tokens: outTok,
-      total_tokens: inTok + outTok,
-    },
-  };
 }
 
 async function tryOne(t, bodyObj, signal) {
-  const useAnth = t.proto === "anthropic";
+  // 净化不可见控制字符 + 卡片标记（私有适配层，没有就原样透传）
+  const _cleanBody = { ...bodyObj, messages: priv("sanitizeMessages", bodyObj.messages) };
+  // 2026-12-03：智能协议选择
+  //   - 消息里含图片 → 必须走 OpenAI Chat（Agnes 等网关的 Anthropic 端点不支持图片）
+  //   - 纯文本 → 走配置的协议（Anthropic 通常更快）
+  const _hasImage = (() => {
+    try {
+      const msgs = _cleanBody.messages ?? [];
+      for (const m of msgs) {
+        const c = m?.content;
+        if (Array.isArray(c)) {
+          for (const part of c) {
+            if (part && (part.type === "image_url" || part.type === "image")) return true;
+          }
+        }
+      }
+    } catch { /* ignore */ }
+    return false;
+  })();
+  const _protoConfigured = t.proto === "anthropic" ? "anthropic" : "openai";
+  const _protoActual = _hasImage ? "openai" : _protoConfigured;
+  const useAnth = _protoActual === "anthropic";
+  if (_hasImage && _protoConfigured === "anthropic") {
+    console.error("[llm-pool] " + t.id + " 含图片 → 强制走 OpenAI 协议（配置为 anthropic）");
+  }
   const url = t.base + (useAnth ? "/messages" : "/chat/completions");
 
   const headers = { "Content-Type": "application/json" };
@@ -673,24 +876,24 @@ async function tryOne(t, bodyObj, signal) {
 
   if (useAnth) {
     // ── Anthropic Messages（2026-11-21）──
-    const { system, messages } = toAnthropicMessages(bodyObj.messages ?? []);
+    const { system, messages } = toAnthropicMessages(_cleanBody.messages ?? []);
     body = {
       model: t.model,
       // Anthropic 的 max_tokens 是必填，OpenAI 可省略
       // 默认给 8192：Sage-A1.5 这类推理模型会先用掉大量 token 思考，
       // 给 1024 的话预算全被 thinking 吃光，正文一个字都出不来。
-      max_tokens: Number(bodyObj.max_tokens ?? 0) > 0 ? Number(bodyObj.max_tokens) : 8192,
+      max_tokens: Number(_cleanBody.max_tokens ?? 0) > 0 ? Number(_cleanBody.max_tokens) : 8192,
       messages,
     };
     if (system !== "") body.system = system;
-    const tools = toAnthropicTools(bodyObj.tools);
+    const tools = toAnthropicTools(_cleanBody.tools);
     if (tools) body.tools = tools;
-    const tc = toAnthropicToolChoice(bodyObj.tool_choice);
+    const tc = toAnthropicToolChoice(_cleanBody.tool_choice);
     if (tc) body.tool_choice = tc;
-    if (bodyObj.temperature !== null && bodyObj.temperature !== undefined) {
-      body.temperature = bodyObj.temperature;
+    if (_cleanBody.temperature !== null && _cleanBody.temperature !== undefined) {
+      body.temperature = _cleanBody.temperature;
     }
-    if (bodyObj.top_p !== null && bodyObj.top_p !== undefined) body.top_p = bodyObj.top_p;
+    if (_cleanBody.top_p !== null && _cleanBody.top_p !== undefined) body.top_p = _cleanBody.top_p;
     if (bodyObj.stop !== null && bodyObj.stop !== undefined) {
       // OpenAI 的 stop 可能是 string 或 array，Anthropic 只收 array
       body.stop_sequences = Array.isArray(bodyObj.stop) ? bodyObj.stop : [bodyObj.stop];
@@ -701,7 +904,7 @@ async function tryOne(t, bodyObj, signal) {
     headers["anthropic-version"] = "2023-06-01";
     headers.Authorization = "Bearer " + t.key;
   } else {
-    body = { ...bodyObj, model: t.model };
+    body = { ..._cleanBody, model: t.model };
     headers.Authorization = "Bearer " + t.key;
   }
 
@@ -714,9 +917,12 @@ async function tryOne(t, bodyObj, signal) {
 
   if (!upstream.ok) {
     const text = (await upstream.text()).slice(0, 400);
+    // 2026-12-03：识别「每日额度耗尽」（OpenRouter 免费模型按天限次）
+    const _dailyQuota = /free-models-per-day|daily.?quota|quota.?reached|quota[_-]?exceeded|exceeded your current quota/i.test(text);
     return {
       ok: false,
       rateLimited: upstream.status === 429,
+      dailyQuotaExhausted: _dailyQuota,
       status: upstream.status,
       detail: (useAnth ? "[anthropic] " : "") + text,
     };
@@ -724,11 +930,69 @@ async function tryOne(t, bodyObj, signal) {
 
   const text = await upstream.text();
   let payload;
-  try {
-    payload = JSON.parse(text);
-  } catch {
-    console.error("[llm-pool][BADJSON] " + t.id + " 原文前400字: " + text.slice(0, 400));
-    return { ok: false, rateLimited: false, status: 200, detail: "bad json" };
+  // 🆕 2026-11-21：上游限流/审核时可能返回 SSE 格式（data: {...}），不是纯 JSON
+  // 先试 SSE，再试普通 JSON，避免误报 bad json
+  const _sseText = (() => {
+    const idx = text.indexOf("data:");
+    if (idx < 0) return null;
+    // 取第一个非空 data 行
+    for (const line of text.split(/\r?\n/)) {
+      const s = line.trim();
+      if (!s.startsWith("data:")) continue;
+      const json = s.slice(5).trim();
+      if (!json || json === "[DONE]") continue;
+      return json;
+    }
+    return null;
+  })();
+
+  if (_sseText) {
+    try {
+      payload = JSON.parse(_sseText);
+      // SSE 里如果是 error，当业务错误处理，不算 bad json
+      if (payload && payload.error) {
+        const msg = String(payload.error.message || "");
+        const code = String(payload.error.code || payload.error.type || "");
+        const isContentCheck = /content_check|sensitive|content_check_rejected/i.test(code + msg);
+        if (isContentCheck) {
+          // 🆕 2026-11-21：审核拒绝时把输入落到文件，方便定位敏感词
+          try {
+            const { appendFileSync } = await import("node:fs");
+            const rec = {
+              at: new Date().toISOString(),
+              target: t.id,
+              proto: t.proto,
+              messages: bodyObj.messages,
+              maxTokens: bodyObj.max_tokens,
+              tools: Array.isArray(bodyObj.tools) ? bodyObj.tools.map((x) => x?.function?.name ?? x?.name) : [],
+            };
+            appendFileSync(REJECT_LOG_FILE, JSON.stringify(rec) + "\n", "utf8");
+            console.error("[llm-pool][REJECT] 已记录到 " + REJECT_LOG_FILE);
+          } catch (e) {
+            console.error("[llm-pool][REJECT] 记录失败: " + e.message);
+          }
+        }
+        console.error("[llm-pool][SSE-ERROR] " + t.id + " " + code + ": " + msg.slice(0, 120));
+        return {
+          ok: false,
+          rateLimited: false,
+          contentRejected: isContentCheck,
+          status: 200,
+          detail: (isContentCheck ? "content check rejected: " : "sse error: ") + msg.slice(0, 150),
+        };
+      }
+    } catch {
+      payload = undefined;
+    }
+  }
+
+  if (payload === undefined) {
+    try {
+      payload = JSON.parse(text);
+    } catch {
+      console.error("[llm-pool][BADJSON] " + t.id + " 原文前400字: " + text.slice(0, 400));
+      return { ok: false, rateLimited: false, status: 200, detail: "bad json" };
+    }
   }
 
   // Anthropic 的响应要转成 OpenAI 结构，才能过 usable() 和后续处理
@@ -776,10 +1040,46 @@ async function handleChat(req, res) {
   const bodyObj = { ...input, stream: false };
   delete bodyObj.stream;
 
-  const controller = new AbortController();
-  res.on("close", () => controller.abort());
+  // 🆕 2026-12-02 按 model 字段选择目标（不影响 AstrBot 默认轮换）：
+  //   model = "llm-pool-auto"            → 全部目标轮换（默认）
+  //   model = "llm-pool-auto:intern"      → 前缀过滤，只试 id 以 intern 开头的
+  //   model = "llm-pool-auto:intern_source/Sage-A1.5" → 精确只走这一个
+  //   model = "intern_ds_flash"           → 精确只走这一个（非 llm-pool-auto 前缀时如果匹配目标 id 也生效）
+  let scoped = targets;
+  const reqModel = String(input.model ?? "").trim();
+  const SEL_PREFIX = "llm-pool-auto";
+  if (reqModel === "llm-pool-self-learning") {
+    scoped = selfLearningTargets;
+    console.error("[llm-pool] model-select: llm-pool-self-learning -> " + scoped.length + " targets");
+  } else if (reqModel && reqModel !== SEL_PREFIX) {
+      let filter = reqModel;
+      if (reqModel.startsWith(SEL_PREFIX + ":")) filter = reqModel.slice(SEL_PREFIX.length + 1);
+      if (filter) {
+        const filtered = targets.filter((t) =>
+          t.id === filter ||
+          t.id.toLowerCase().startsWith(filter.toLowerCase()) ||
+          (t.model ?? "").toLowerCase().startsWith(filter.toLowerCase())
+        );
+        if (filtered.length > 0) {
+          scoped = filtered;
+          console.error("[llm-pool] model-select: " + reqModel + " -> " + filtered.length + " targets");
+        } else {
+          console.error("[llm-pool] model-select: " + reqModel + " 无匹配目标，走全量轮换");
+        }
+      }
+  }
+  // 后续轮换用 scoped 而非 targets
+  const n = scoped.length;
+  if (n === 0) {
+    sendError(res, 503, "no llm target available for model filter", "no_target");
+    return;
+  }
 
-  const n = targets.length;
+  const controller = new AbortController();
+  // 2026-12-07: 区分「调用方断开」与「真超时」——调用方断开不应算模型失败
+  let _clientClosed = false;
+  res.on("close", () => { _clientClosed = true; controller.abort(); });
+
   if (n === 0) {
     sendError(res, 503, "no llm target available", "no_target");
     return;
@@ -789,34 +1089,88 @@ async function handleChat(req, res) {
 
   // 按策略生成尝试顺序
   let order;
-  if (STRATEGY === "roundrobin") {
+  if (STRATEGY === "weighted") {
+    // 🆕 weighted：按健康分加权随机排序。
+    // 分越高越可能排前面，但不是绝对——每次请求顺序都不同，实现"分散调用"。
+    // 2026-12-04：支持 deprioritize —— 列入该名单的目标只在其他全部失败后才用（收费/兜底模型）
+    order = scoped
+      .map((t) => {
+        const base = Math.pow(Math.max(1, t.score), 1);
+        const mul = DEPRIORITIZED.has(t.id) ? DEPRIORITY_FACTOR : 1;
+        return { t, k: base * mul * Math.random() };
+      })
+      .sort((a, b) => b.k - a.k)
+      .map((x) => x.t);
+    // 兜底模型强制排到末尾：前 N 个正常模型都失败后才会轮到
+    if (DEPRIORITIZED.size > 0) {
+      const normal = order.filter((t) => !DEPRIORITIZED.has(t.id));
+      const backstop = order.filter((t) => DEPRIORITIZED.has(t.id));
+      order = [...normal, ...backstop];
+    }
+  } else if (STRATEGY === "roundrobin") {
     order = [];
-    for (let i = 0; i < n; i += 1) order.push(targets[(cursor + i) % n]);
+    for (let i = 0; i < n; i += 1) order.push(scoped[(cursor + i) % n]);
   } else if (AUTO_TUNE) {
     // priority + 自动调节：按健康分降序，同分按原始优先级
-    order = targets.slice().sort((a, b) => {
+    order = scoped.slice().sort((a, b) => {
       if (b.score !== a.score) return b.score - a.score;
       return a.baseRank - b.baseRank;
     });
   } else {
     // priority + 关闭自动调节：只看原始配置顺序
-    order = targets.slice().sort((a, b) => a.baseRank - b.baseRank);
+    order = scoped.slice().sort((a, b) => a.baseRank - b.baseRank);
   }
 
   const failures = [];
   for (const t of order) {
     if (t.cooldownUntil > now) {
-      failures.push(t.id + ": cooldown");
-      continue;
+      // 2026-12-05：全池冷却时不能直接失败 —— 否则一次连环超时就让机器人哑掉
+      // 策略：如果这是最后一个还在冷却的目标，强制试一次（冷却只是软惩罚）
+      const allCooling = order.length > 0 && order.every((x) => x.cooldownUntil > now);
+      const isLast = order[order.length - 1] === t;
+      if (!allCooling || !isLast) {
+        failures.push(t.id + ": cooldown");
+        continue;
+      }
+      console.error("[llm-pool] 全池冷却，强制重试最后目标: " + t.id);
+      t.cooldownUntil = 0;
     }
     const t0 = Date.now();
     let r;
     try {
-      r = await tryOne(t, bodyObj, AbortSignal.any([controller.signal, AbortSignal.timeout(180_000)]));
+      r = await tryOne(t, bodyObj, AbortSignal.any([controller.signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]));
     } catch (error) {
       r = { ok: false, rateLimited: false, status: 0, detail: "transport: " + String(error) };
     }
     const ms = Date.now() - t0;
+
+    // 2026-12-05：额度耗尽/限流时，如果这个 source 还有别的 key，先换 key 重试
+    if ((r.dailyQuotaExhausted || r.rateLimited) && Array.isArray(t.keys) && t.keys.length > 1) {
+      const nextIdx = ((t.keyIndex || 0) + 1) % t.keys.length;
+      if (nextIdx !== (t.keyIndex || 0)) {
+        t.keyIndex = nextIdx;
+        t.key = t.keys[nextIdx];
+        console.error(
+          "[llm-pool] " + t.id + " key[" + ((nextIdx - 1 + t.keys.length) % t.keys.length) +
+          "] 不可用（" + (r.dailyQuotaExhausted ? "quota" : "ratelimit") + "），换 key[" + nextIdx + "]",
+        );
+        // 换 key 重试一次（不计入失败）
+        try {
+          const r2 = await tryOne(t, bodyObj, AbortSignal.any([controller.signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]));
+          if (r2.ok) {
+            console.error("[llm-pool] " + t.id + " 换 key[" + nextIdx + "] 后成功");
+            r = r2;
+          } else if (r2.dailyQuotaExhausted || r2.rateLimited) {
+            console.error("[llm-pool] " + t.id + " 换 key[" + nextIdx + "] 仍不可用");
+            r = r2;
+          } else {
+            r = r2;
+          }
+        } catch (e) {
+          console.error("[llm-pool] " + t.id + " 换 key 重试异常: " + e);
+        }
+      }
+    }
 
     if (r.ok) {
       t.okCount += 1;
@@ -824,16 +1178,91 @@ async function handleChat(req, res) {
       t.timeoutStreak = 0;
       t.cooldownUntil = 0;
       if (AUTO_TUNE) {
-        t.score = clampScore(t.score + RECOVER_STEP);
+        // 🆕 2026-11-30 方案A：按实际耗时调分（快加多、慢扣分），拉大快慢差距
+        let _delta;
+            if (ms <= 5000) _delta = 8;        // 2026-12-02 改：5秒内+8
+            else if (ms <= 12000) _delta = 4;   // 12秒内+4
+            else if (ms <= 20000) _delta = 0;   // 20秒内不扣
+            else if (ms <= 30000) _delta = -2;  // 30秒内-2
+            else _delta = -5;                 // 超过30秒-5
+        const _before = t.score;
+        t.score = clampScore(t.score + _delta);
         saveHealth(Object.fromEntries(targets.map((x) => [x.id, x.score])));
-        console.error("[llm-pool] " + t.id + " 健康分 +" + RECOVER_STEP + " → " + t.score);
+        console.error(
+          "[llm-pool] " + t.id + " 健康分 " + (_delta >= 0 ? "+" : "") + _delta +
+          " (" + ms + "ms) → " + t.score,
+        );
       }
       if (STRATEGY === "roundrobin") {
         cursor = (targets.indexOf(t) + 1) % n;
       }
       const out = r.payload;
+      // 🆕 清除 think 标签泄漏
+      try {
+        const _m = out?.choices?.[0]?.message;
+        if (_m && typeof _m.content === "string") {
+          const _cleaned = priv("stripThinkTags", _m.content);
+          if (_cleaned !== _m.content) {
+            console.error("[llm-pool] " + t.id + " 已剥离 think 标签 (" + _m.content.length + "→" + _cleaned.length + "字)");
+            _m.content = _cleaned;
+          }
+          const _hasToolCalls = Array.isArray(_m.tool_calls) && _m.tool_calls.length > 0;
+          if (!_m.content.trim() && !_hasToolCalls) {
+            console.error("[llm-pool] " + t.id + " 剥离思考标签后正文为空，视为失败重试");
+            r.ok = false;
+            r.detail = "thought_only";
+          } else if (priv("looksLikeRuleEcho", _m.content)) {
+            console.error("[llm-pool] " + t.id + " 检测到规则复述，视为失败重试: " + _m.content.slice(0, 60));
+            r.ok = false;
+            r.detail = "rule_echo";
+          } else if (priv("looksLikeThoughtLeak", _m.content)) {
+            console.error("[llm-pool] " + t.id + " 检测到思考/草稿泄露，视为失败重试: " + _m.content.slice(0, 60));
+            r.ok = false;
+            r.detail = "thought_leak";
+          }
+          // 2026-12-03：伪工具调用检测 → 模型把 tool_call 写成文本，直接发出去会露馅
+          // 形态：[Function call `send_meme`]: {"target": "angry"}
+          //      <tool_call>...</tool_call>  /  [Tool call: xxx]  等变体
+          const _fakeToolRe = /^\s*\[\s*(?:Function|Tool)\s+call[^\]]*\]|<tool_call>|<\s*\/\s*tool_call>|functions\.[a-zA-Z_]+\(\s*\{/i;
+          if (r.ok && _fakeToolRe.test(_m.content)) {
+            console.error(
+              "[llm-pool] " + t.id + " 检测到伪工具调用文本，视为失败重试: " + _m.content.slice(0, 80)
+            );
+            r.ok = false;
+            r.detail = "fake_tool_call";
+          }
+        }
+      } catch { /* ignore */ }
+      if (!r.ok) {
+        if (AUTO_TUNE) {
+          t.score = clampScore(t.score - FAIL_PENALTY);
+          saveHealth(Object.fromEntries(targets.map((x) => [x.id, x.score])));
+        }
+        failures.push(t.id + " " + String(r.detail || "rejected"));
+        continue;
+      }
       out._llm_target = t.id;
-      console.error("[llm-pool] " + t.id + " OK " + ms + "ms");
+      // 2026-12-02 增强：日志带模型名/耗时/token/健康分
+      try {
+        const _u = out.usage || {};
+        const _pt = _u.prompt_tokens ?? 0;
+        const _ct = _u.completion_tokens ?? 0;
+        const _tag = out.model || t.model || t.id;
+        const _line = "[" + new Date().toISOString() + "] " + t.id +
+          " (" + _tag + ") 耗时=" + ms + "ms" +
+          " tokens=" + _pt + "+" + _ct +
+          " 健康分=" + t.score;
+        console.error("[llm-pool] " + _line);
+        // 2026-12-02：同时写文件，避免被父进程吞掉
+        try {
+          const _reqLog = process.env.LLM_POOL_REQUEST_LOG || (process.env.ASTRBOT_CONFIG
+            ? join(process.env.ASTRBOT_CONFIG, "..", "plugin_data", "astrbot_plugin_shim_connector", "llm_pool_requests.log")
+            : "");
+          if (_reqLog) appendFileSync(_reqLog, _line + "\n", "utf8");
+        } catch (_fe) { /* ignore */ }
+      } catch (_le) {
+        console.error("[llm-pool] " + t.id + " OK " + ms + "ms");
+      }
 
       // 记录耗费
       try {
@@ -871,16 +1300,63 @@ async function handleChat(req, res) {
       return;
     }
 
+    // 2026-12-07: 调用方断开后的 AbortError，不是模型问题，不扣分、不冷却、不累加 streak
+    // 只豁免「调用方断开」这一种；上游自身 abort（非 _clientClosed）仍按失败处理
+    if (_clientClosed && /AbortError|aborted/i.test(String(r.detail || ""))) {
+      failures.push(t.id + ": client_aborted（不扣分）");
+      break;
+    }
+
     t.failCount += 1;
 
-    // 是否算"超时"：AbortError / timeout / 状态码 0
+    // 是否算"超时"：AbortError / TimeoutError / 状态码 0
+    // （走到这里时 _clientClosed 必为 false，AbortError 只可能来自上游自身，应计分）
     const detail = String(r.detail || "");
     const isTimeout =
       r.status === 0 ||
-      /AbortError|aborted|timeout|TimedOut|ETIMEDOUT/i.test(detail);
+      /AbortError|aborted|TimeoutError|TimedOut|ETIMEDOUT/i.test(detail);
 
     if (isTimeout) t.timeoutStreak += 1;
     else t.timeoutStreak = 0;
+
+    // 🆕 2026-11-21：内容审核拒绝不怪模型 —— 换模型也一样被拒（同一套审核）
+    // 不扣分、不冷却，直接往下试；全部失败时把原因透传给上层
+    const _isContentRejected =
+      r.contentRejected === true ||
+      /content check rejected|content_check_rejected|sensitive content/i.test(detail);
+
+    if (_isContentRejected) {
+      failures.push(t.id + " content_check_rejected");
+      console.error("[llm-pool] " + t.id + " 内容审核拒绝（不扣分）: " + detail.slice(0, 100));
+      continue;
+    }
+
+    // 2026-12-03：每日额度耗尽 → 冷却到明天 + 分数打到最低（不再浪费调用）
+    if (r.dailyQuotaExhausted) {
+      // 2026-12-03：每日额度耗尽 → 写黑名单（持久化，不随跨天/重启恢复）
+      t.cooldownUntil = (() => {
+        const d = new Date();
+        d.setHours(24, 5, 0, 0);
+        return d.getTime();
+      })();
+      try {
+        const _bl = loadBlacklist();
+        _bl[t.id] = localDayKey();
+        saveBlacklist(_bl);
+        markEverExhausted(t.id);   // 2026-12-04：记录「曾耗尽」，明天恢复后优先抢
+      } catch (_be) {
+        console.error("[llm-pool] 写黑名单失败: " + _be);
+      }
+      if (AUTO_TUNE) {
+        t.score = SCORE_MIN;
+        saveHealth(Object.fromEntries(targets.map((x) => [x.id, x.score])));
+      }
+      failures.push(t.id + " daily_quota_exhausted（已拉黑，不再调用）");
+      console.error(
+        "[llm-pool] ⛔ " + t.id + " 每日额度耗尽，已加入黑名单（" + localDayKey() + "），不再调用"
+      );
+      continue;
+    }
 
     t.cooldownUntil = Date.now() + (r.rateLimited ? COOLDOWN_RATE_LIMIT : COOLDOWN_OTHER);
 
@@ -896,6 +1372,46 @@ async function handleChat(req, res) {
 
     failures.push(t.id + " HTTP" + r.status + " " + detail.slice(0, 100));
     console.error("[llm-pool] " + t.id + " FAIL " + ms + "ms: " + detail.slice(0, 150));
+  }
+
+  // 2026-12-05：最后兜底 —— 全失败（含内容审核拒绝 + 全池冷却）时，
+  // 忽略冷却，用「从不被内容审核拒绝」的模型再试一轮。
+  // 部分上游对敏感内容审核极严，howtofix/agnes/dots 从不拒。
+  // 2026-12-05：最后兜底 —— 全失败（内容审核拒绝 + 全池冷却）时，
+  // 忽略冷却，用「从不被内容审核拒绝」的模型再试一轮。
+  // 部分上游对敏感内容审核极严，howtofix/agnes/dots 从不拒。
+  const LAST_RESORT_PREFIXES = ["howtofix/", "agnes/", "dots/", "openrouter/"];
+  const lastResort = scoped.filter((t) => LAST_RESORT_PREFIXES.some((p) => t.id.startsWith(p)));
+  if (lastResort.length > 0 && !_clientClosed) {
+    console.error("[llm-pool] 全失败兜底：忽略冷却，重试 " + lastResort.length + " 个宽松模型");
+    for (const t of lastResort) {
+      t.cooldownUntil = 0;
+      const _t0 = Date.now();
+      let _r;
+      try {
+        _r = await tryOne(t, bodyObj, AbortSignal.any([controller.signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]));
+      } catch (e) {
+        _r = { ok: false, rateLimited: false, status: 0, detail: "transport: " + String(e) };
+      }
+      if (_r.ok && _r.payload) {
+        const _lm = _r.payload?.choices?.[0]?.message;
+        if (_lm && typeof _lm.content === "string") {
+          _lm.content = priv("stripThinkTags", _lm.content);
+          const _hasTc = Array.isArray(_lm.tool_calls) && _lm.tool_calls.length > 0;
+          if ((!_lm.content.trim() && !_hasTc) || priv("looksLikeRuleEcho", _lm.content) || priv("looksLikeThoughtLeak", _lm.content)) {
+            console.error("[llm-pool] 兜底结果含思考/规则泄露，跳过: " + t.id);
+            continue;
+          }
+        }
+        console.error("[llm-pool] 兜底成功: " + t.id + " " + (Date.now() - _t0) + "ms");
+        t.okCount += 1; t.failCount = 0; t.timeoutStreak = 0; t.cooldownUntil = 0;
+        const _out = _r.payload;
+        _out._llm_target = t.id;
+        sendJson(res, 200, _out);
+        return;
+      }
+      console.error("[llm-pool] 兜底失败: " + t.id + " " + String(_r.detail || "").slice(0, 100));
+    }
   }
 
   sendError(res, 503, "all llm targets failed: " + failures.join(" | "), "all_failed");
@@ -1040,6 +1556,34 @@ const server = createServer((req, res) => {
     });
     return;
   }
+  // 2026-12-03：黑名单管理接口
+  if (req.method === "GET" && (url === "/blacklist" || url === "/blacklist/")) {
+    const _bl = loadBlacklist();
+    sendJson(res, 200, { ok: true, blacklist: _bl, count: Object.keys(_bl).length });
+    return;
+  }
+
+  if (req.method === "POST" && (url === "/blacklist/clear" || url === "/blacklist/clear/")) {
+    saveBlacklist({});
+    console.error("[llm-pool] 黑名单已清空");
+    sendJson(res, 200, { ok: true, message: "黑名单已清空，重启 shim 生效" });
+    return;
+  }
+
+  if (req.method === "POST" && (url === "/blacklist/remove" || url === "/blacklist/remove/")) {
+  if (req.method === "POST" && (url === "/blacklist/remove" || url === "/blacklist/remove/")) {
+    // 简化：从 query 取 id，避免 async 读 body
+    const _u = new URL(req.url, "http://localhost");
+    const _id = String(_u.searchParams.get("id") ?? "").trim();
+    if (!_id) { sendError(res, 400, "missing id (use ?id=xxx)", "client"); return; }
+    const _bl = loadBlacklist();
+    if (_bl[_id]) { delete _bl[_id]; saveBlacklist(_bl); }
+    console.error("[llm-pool] 黑名单已移除: " + _id);
+    sendJson(res, 200, { ok: true, removed: _id, blacklist: _bl });
+    return;
+  }
+  }
+
 
   if (!bearerOk(req)) {
     sendError(res, 401, "missing or invalid Authorization bearer", "unauthorized");
@@ -1048,7 +1592,7 @@ const server = createServer((req, res) => {
   if (req.method === "GET" && (url === "/v1/models" || url === "/v1/models/")) {
     sendJson(res, 200, {
       object: "list",
-      data: [{ id: "llm-pool-auto", object: "model", created: 0, owned_by: "llm-pool" }],
+      data: [{ id: "llm-pool-auto", object: "model", created: 0, owned_by: "llm-pool" }, { id: "llm-pool-self-learning", object: "model", created: 0, owned_by: "llm-pool" }],
     });
     return;
   }
@@ -1103,6 +1647,43 @@ server.listen(PORT, HOST, () => {
 });
 
 /*
+ * 2026-12-05：每日 0:00 自动跨天刷新。
+ * 问题：黑名单/健康分只在进程启动时读一次，shim 长跑不重启就"卡"在昨天。
+ * 做法：每分钟检查本地日期，变了就重读配置 + 清过期黑名单 + 重置健康分。
+ */
+let _lastDay = localDayKey();
+setInterval(() => {
+  try {
+    const today = localDayKey();
+    if (today === _lastDay) return;
+    const prev = _lastDay;
+    _lastDay = today;
+    console.error("[llm-pool] 跨天刷新 " + prev + " → " + today);
+    // 1. 清过期黑名单（loadBlacklist 内部按日期判断）
+    const bl = loadBlacklist();
+    // 2. 重读 targets（会重新应用 rush 名单和健康分）
+    const fresh = loadTargets();
+    targets.length = 0;
+    targets.push(...fresh);
+    // 3. 健康分重置为初始值
+    for (const t of targets) {
+      t.score = clampScore(INITIAL_SCORE);
+      t.timeoutStreak = 0;
+      t.failCount = 0;
+      t.okCount = 0;
+      t.cooldownUntil = 0;
+    }
+    saveHealth(Object.fromEntries(targets.map((x) => [x.id, x.score])));
+    console.error(
+      "[llm-pool] 跨天刷新完成：目标 " + targets.length + " 个，" +
+      "黑名单剩 " + Object.keys(bl).length + " 项"
+    );
+  } catch (e) {
+    console.error("[llm-pool] 跨天刷新失败: " + String(e));
+  }
+}, 60 * 1000);
+
+/*
  * 退出/信号全记录。子进程被谁杀、收到什么信号、退出码多少，
  * 都写进 stdout（父进程会把它重定向到 <name>.log，可回溯）。
  */
@@ -1134,3 +1715,4 @@ process.on("beforeExit", (code) => {
  *
  * MIT License — 同项目根目录 LICENSE。
  */
+

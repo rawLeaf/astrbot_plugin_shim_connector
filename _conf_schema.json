@@ -279,6 +279,13 @@
         "hint": "priority = 按优先级；roundrobin = 轮换均摊。",
         "obvious_hint": true
       },
+      "proto_map": {
+        "description": "协议（逐目标）",
+        "type": "string",
+        "default": "",
+        "hint": "给特定识图模型换协议。格式：目标id=anthropic，逗号分隔。留空全部走 OpenAI。",
+        "obvious_hint": true
+      },
       "priority": {
         "description": "优先级列表",
         "type": "list",
@@ -337,6 +344,18 @@
         "default": "",
         "_special": "divider",
         "hint": "免费/收费模型清单见插件页「模型名册」，或看 SKILL.md。",
+        "obvious_hint": true
+      },
+      "deprioritize": {
+        "description": "兜底模型（收费）",
+        "type": "list",
+        "items": {
+          "type": "string"
+        },
+        "default": [
+          "sf/step-5"
+        ],
+        "hint": "列入的模型只在其他全部失败后才用。用于收费模型少用、只兜底。",
         "obvious_hint": true
       }
     }
@@ -459,6 +478,18 @@
         "default": "",
         "_special": "divider",
         "hint": "免费/收费模型清单见插件页「模型名册」，或看 SKILL.md。",
+        "obvious_hint": true
+      },
+      "deprioritize": {
+        "description": "兜底模型（收费）",
+        "type": "list",
+        "items": {
+          "type": "string"
+        },
+        "default": [
+          "sf/step-5"
+        ],
+        "hint": "列入的模型只在其他全部失败后才用。用于收费模型少用、只兜底。",
         "obvious_hint": true
       }
     }
