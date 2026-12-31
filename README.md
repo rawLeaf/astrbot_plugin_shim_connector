@@ -676,14 +676,20 @@ provider = [{
 
 所有 shim 只绑 `127.0.0.1`，用可配置的占位 token 认证，不监听外网。
 
-**安全性审计结论**（2026-10-29 实测）：
+**安全性审计结论**（2026-10-29 实测，2026-12-31 复核）：
 
 | 项 | 结果 |
 |---|---|
-| 对外域名 | 全部官方（trae / 腾讯 / qoder），**零第三方** |
+| 对外域名 | 仅官方域名：Trae CN 账号/用量 `api.trae.cn`，对话网关 `trae-api-cn.mchost.guru`、agent-v3 网关 `api5-normal.mchost.guru`（Trae CN 官方客户端 `product.json` 的 `bootConfig.agent/remote/ckg/cue/hub` 同款，DNS 为 `bytedns3.com`）；WorkBuddy / Qoder 官方域名。**无第三方中转/代理、无遥测** |
 | 遥测上报 | **无**（telemetry/analytics/beacon/sentry 等全无命中）|
 | 凭据写盘 | qoder 0 处、workbuddy 0 处；trae 只写回用户自己的 `TRAE_AUTH_FILE` |
 | 凭据打日志 | 不打印 token 值，只打印路径和状态 |
+
+> **关于 Trae CN 的 `mchost.guru` 域名**：它不是第三方代理，而是 Trae CN 官方客户端配置的 API 网关
+> （官方客户端 `product.json` 的 `bootConfig` 中 `agent/remote/ckg/cue/hub` 均指向 `https://trae-api-cn.mchost.guru`，
+> DNS 走字节跳动 `bytedns3.com`）。`api.trae.cn` 只承载 OAuth/账号/用量等接口，实测 `/api/ide/...`、
+> `/api/agent/v3/...` 在该域名返回 404，不能替代聊天网关。图片上传地址已加官方域名白名单校验（仅 HTTPS、
+> 仅官方域名、禁止跨主机重定向），避免服务端返回的 `upload_hosts` / `store_uri` 把凭据或图片带到任意主机。
 
 ## 常见问题
 
@@ -880,6 +886,6 @@ WorkBuddy（腾讯 CodeBuddy） / Trae（字节） / Qoder（阿里）的服务�
 ---
 ## 变更日志
 
-当前版本 **1.7.13** —— 完整变更见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本 **1.7.14** —— 完整变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---

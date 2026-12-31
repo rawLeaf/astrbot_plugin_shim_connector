@@ -72,10 +72,10 @@ async function apiGet(path, params = {}) {
   return unwrap(await withTimeout(bridge.apiGet(path, params), REQ_TIMEOUT, "请求超时"));
 }
 
-async function apiPost(path, body = {}) {
+async function apiPost(path, body = {}, timeoutMs = REQ_TIMEOUT) {
   const bridge = await waitBridge();
   if (!bridge) throw new Error("没有检测到 AstrBot Pages bridge，请从 AstrBot WebUI 插件页进入");
-  return unwrap(await withTimeout(bridge.apiPost(path, body), REQ_TIMEOUT, "请求超时"));
+  return unwrap(await withTimeout(bridge.apiPost(path, body), timeoutMs, "请求超时"));
 }
 
 function notice(msg, kind = "info", ms = 4000) {
@@ -861,6 +861,23 @@ async function loadModels() {
   }
 }
 
+/** 回源刷新官方名册（WorkBuddy 绕过 10 分钟缓存），同步 provider 后再重载页面列表。 */
+async function refreshOfficialModels() {
+  const btn = q("#reloadModels");
+  const old = btn ? btn.textContent : "";
+  if (btn) { btn.disabled = true; btn.textContent = "同步中…"; }
+  try {
+    const r = await apiPost("refresh-models", { name: state.shim }, 120000);
+    if (r && r.ok === false) throw new Error(r.message || "同步失败");
+    await loadModels();
+    notice(`官方名册已刷新：${r?.total ?? 0} 个模型（免费 ${r?.free ?? 0}）`, "ok", 3000);
+  } catch (e) {
+    notice("刷新官方名册失败：" + e.message, "err");
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = old; }
+  }
+}
+
 function renderModels() {
   const list = q("#modelList");
 
@@ -1315,6 +1332,7 @@ async function init() {
   qa(".tab").forEach(t => { t.onclick = () => switchTab(t.dataset.tab); });
   q("#refreshAll").onclick = () => {
     if (state.tab === "accounts") loadAccounts(true);
+    else if (state.tab === "models") refreshOfficialModels();
     else switchTab(state.tab);
   };
   qa(".region-tab").forEach(t => {
@@ -1343,7 +1361,7 @@ async function init() {
   q("#closeLogin").onclick = closeLogin;
   q("#shimSelect").onchange = (e) => { state.shim = e.target.value; loadModels(); };
   q("#costShim").onchange = (e) => { state.costShim = e.target.value; loadCost(); };
-  q("#reloadModels").onclick = loadModels;
+  q("#reloadModels").onclick = refreshOfficialModels;
   qa("[data-qregion]").forEach(b => {
     b.onclick = () => {
       state.qoderRegion = b.dataset.qregion;

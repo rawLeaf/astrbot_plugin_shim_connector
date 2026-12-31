@@ -107,12 +107,13 @@
               <option value="trae">Trae（国内）</option>
             </optgroup>
           </select>
-          <button class="btn" id="reloadModels" type="button">重新拉取</button>
+          <button class="btn" id="reloadModels" type="button">刷新官方名册</button>
         </div>
       </div>
       <p class="hint">
         按「免费 → 成本 → 延迟」排序。<code>?</code> 表示未实测（可能无权限）。
-        勾选要启用的模型，保存后会重新注册 provider。
+        勾选要启用的模型，保存后会重新注册 provider。<br />
+        「刷新官方名册」会回源拉取上游官方名册（WorkBuddy 绕过 10 分钟缓存）并同步模型；在模型页点顶部「刷新」也会做同样的事。
       </p>
       <div class="qregion-bar" id="qoderRegionBar" hidden>
         <span class="qregion-label">Qoder 区域：</span>

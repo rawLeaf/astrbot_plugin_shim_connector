@@ -586,6 +586,10 @@ const REQUEST_TIMEOUT_MS = (() => {
   if (Number.isFinite(raw) && raw >= 5000 && raw <= 180000) return raw;
   return 20000;  // 2026-12-08: 45s→20s（用户拍板；45s 让 intern_ds_flash 每次失败卡满超时，7×45=315s 太慢）
 })();
+// 2026-12-27：howtofix 延迟 12-27s，单次超时放宽到 45s（其余保持 20s）
+function _timeoutFor(t) {
+  return String((t && t.id) || "").startsWith("howtofix/") ? Math.max(REQUEST_TIMEOUT_MS, 45000) : REQUEST_TIMEOUT_MS;
+}
 
 const LIMIT = 64 * 1024 * 1024;
 function readBody(req) {
@@ -839,6 +843,63 @@ function fromAnthropicResponse(payload, model) {
   }
 }
 
+/**
+ * 2026-12-27：把 OpenAI 兼容的 SSE delta 流聚合成一个完整的 chat.completion 对象。
+ * howtofix 渠道只接受 stream:true；非流式调用会返回 choices:[] 的空 SSE。
+ * 旧解析只取第一个 data 帧，导致 content 永远为空。
+ */
+function aggregateOpenAiSse(text, model) {
+  let content = "";
+  let reasoning = "";
+  let finish = null;
+  let usage = null;
+  let id = "";
+  let created = 0;
+  let got = false;
+  const toolMap = new Map();
+  for (const line of String(text).split(/\r?\n/)) {
+    const s = line.trim();
+    if (!s.startsWith("data:")) continue;
+    const rawJson = s.slice(5).trim();
+    if (!rawJson || rawJson === "[DONE]") continue;
+    let j;
+    try { j = JSON.parse(rawJson); } catch { continue; }
+    if (j && j.error) return null;
+    if (j && j.usage) usage = j.usage;
+    const ch = j && j.choices && j.choices[0];
+    if (!ch) continue;
+    got = true;
+    id = id || j.id || "";
+    created = created || j.created || 0;
+    const d = ch.delta || {};
+    if (typeof d.content === "string") content += d.content;
+    if (typeof d.reasoning_content === "string") reasoning += d.reasoning_content;
+    if (Array.isArray(d.tool_calls)) {
+      for (const tc of d.tool_calls) {
+        const idx = typeof tc.index === "number" ? tc.index : toolMap.size;
+        if (!toolMap.has(idx)) toolMap.set(idx, { id: "", type: "function", function: { name: "", arguments: "" } });
+        const slot = toolMap.get(idx);
+        if (tc.id) slot.id = tc.id;
+        if (tc.type) slot.type = tc.type;
+        const fn = tc.function || {};
+        if (fn.name) slot.function.name += fn.name;
+        if (fn.arguments) slot.function.arguments += fn.arguments;
+      }
+    }
+    if (ch.finish_reason) finish = ch.finish_reason;
+  }
+  if (!got) return null;
+  const msg = { role: "assistant", content: content || null };
+  if (reasoning) msg.reasoning_content = reasoning;
+  if (toolMap.size > 0) {
+    msg.tool_calls = [...toolMap.entries()].sort((a, b) => a[0] - b[0]).map(([, v]) => v);
+    if (!finish || finish === "stop") finish = "tool_calls";
+  }
+  const out = { id: id || ("chatcmpl-" + Date.now()), object: "chat.completion", created: created || Math.floor(Date.now() / 1000), model, choices: [{ index: 0, message: msg, finish_reason: finish || "stop" }] };
+  if (usage) out.usage = usage;
+  return out;
+}
+
 async function tryOne(t, bodyObj, signal) {
   // 净化不可见控制字符 + 卡片标记（私有适配层，没有就原样透传）
   const _cleanBody = { ...bodyObj, messages: priv("sanitizeMessages", bodyObj.messages) };
@@ -901,6 +962,12 @@ async function tryOne(t, bodyObj, signal) {
     headers.Authorization = "Bearer " + t.key;
   } else {
     body = { ..._cleanBody, model: t.model };
+    // 2026-12-27：howtofix 上游只认 stream:true（非流式返回空 choices 的 SSE）
+    if (t.id.startsWith("howtofix/")) body.stream = true;
+    // 2026-12-30：dots 官方接口默认带深度思考，20s 超时偏多；文档支持关闭
+    if (t.id.startsWith("dots/")) {
+      body.chat_template_kwargs = { ...(body.chat_template_kwargs || {}), enable_thinking: false };
+    }
     headers.Authorization = "Bearer " + t.key;
   }
 
@@ -926,6 +993,11 @@ async function tryOne(t, bodyObj, signal) {
 
   const text = await upstream.text();
   let payload;
+  // 2026-12-27：先把 OpenAI 风格的 delta 流聚合回完整 chat.completion（howtofix 强制 stream:true）
+  if (t.id.startsWith("howtofix/") || /"delta"\s*:\s*\{/.test(text)) {
+    const _agg = aggregateOpenAiSse(text, t.model);
+    if (_agg !== null) payload = _agg;
+  }
   // 🆕 2026-11-21：上游限流/审核时可能返回 SSE 格式（data: {...}），不是纯 JSON
   // 先试 SSE，再试普通 JSON，避免误报 bad json
   const _sseText = (() => {
@@ -942,7 +1014,7 @@ async function tryOne(t, bodyObj, signal) {
     return null;
   })();
 
-  if (_sseText) {
+  if (payload === undefined && _sseText) {
     try {
       payload = JSON.parse(_sseText);
       // SSE 里如果是 error，当业务错误处理，不算 bad json
@@ -1019,6 +1091,30 @@ async function tryOne(t, bodyObj, signal) {
     return { ok: false, rateLimited: false, status: 200, detail: "empty content" };
   }
   return { ok: true, payload };
+}
+
+function sendStreamResponse(res, out) {
+  res.writeHead(200, {
+    "Content-Type": "text/event-stream; charset=utf-8",
+    "Cache-Control": "no-cache",
+    Connection: "keep-alive",
+  });
+  const frame = (o) => "data: " + JSON.stringify(o) + "\n\n";
+  const base = { id: out.id, object: "chat.completion.chunk", created: out.created, model: out.model };
+  const msg = out.choices[0].message;
+  if (typeof msg.reasoning_content === "string" && msg.reasoning_content !== "") {
+    res.write(frame({ ...base, choices: [{ index: 0, delta: { reasoning_content: msg.reasoning_content }, finish_reason: null }] }));
+  }
+  if (typeof msg.content === "string" && msg.content !== "") {
+    res.write(frame({ ...base, choices: [{ index: 0, delta: { content: msg.content }, finish_reason: null }] }));
+  }
+  if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
+    res.write(frame({ ...base, choices: [{ index: 0, delta: { tool_calls: msg.tool_calls.map((tc, i) => ({ index: i, id: tc.id, type: "function", function: tc.function })) }, finish_reason: null }] }));
+  }
+  res.write(frame({ ...base, choices: [{ index: 0, delta: {}, finish_reason: out.choices[0].finish_reason }] }));
+  if (out.usage) res.write(frame({ ...base, choices: [], usage: out.usage }));
+  res.write("data: [DONE]\n\n");
+  res.end();
 }
 
 async function handleChat(req, res) {
@@ -1134,37 +1230,54 @@ async function handleChat(req, res) {
     const t0 = Date.now();
     let r;
     try {
-      r = await tryOne(t, bodyObj, AbortSignal.any([controller.signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]));
+      r = await tryOne(t, bodyObj, AbortSignal.any([controller.signal, AbortSignal.timeout(_timeoutFor(t))]));
     } catch (error) {
       r = { ok: false, rateLimited: false, status: 0, detail: "transport: " + String(error) };
     }
     const ms = Date.now() - t0;
 
     // 2026-12-05：额度耗尽/限流时，如果这个 source 还有别的 key，先换 key 重试
+    // 2026-12-27：遍历剩余 key，记住额度耗尽的 key（不再选它）；
+    //             只要还有非额度耗尽的 key，就不把整个目标拉黑。
     if ((r.dailyQuotaExhausted || r.rateLimited) && Array.isArray(t.keys) && t.keys.length > 1) {
-      const nextIdx = ((t.keyIndex || 0) + 1) % t.keys.length;
-      if (nextIdx !== (t.keyIndex || 0)) {
+      if (!t.quotaKeys) t.quotaKeys = new Set();
+      if (r.dailyQuotaExhausted) t.quotaKeys.add(t.keyIndex || 0);
+      const startIdx = t.keyIndex || 0;
+      let sawNonQuotaFailure = false;
+      for (let step = 1; step < t.keys.length; step++) {
+        const nextIdx = (startIdx + step) % t.keys.length;
+        if (t.quotaKeys.has(nextIdx)) continue;
         t.keyIndex = nextIdx;
         t.key = t.keys[nextIdx];
         console.error(
-          "[llm-pool] " + t.id + " key[" + ((nextIdx - 1 + t.keys.length) % t.keys.length) +
-          "] 不可用（" + (r.dailyQuotaExhausted ? "quota" : "ratelimit") + "），换 key[" + nextIdx + "]",
+          "[llm-pool] " + t.id + " key[" + startIdx + "] 不可用（" + (r.dailyQuotaExhausted ? "quota" : "ratelimit") + "），换 key[" + nextIdx + "]",
         );
-        // 换 key 重试一次（不计入失败）
         try {
-          const r2 = await tryOne(t, bodyObj, AbortSignal.any([controller.signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]));
+          const r2 = await tryOne(t, bodyObj, AbortSignal.any([controller.signal, AbortSignal.timeout(_timeoutFor(t))]));
+          r = r2;
           if (r2.ok) {
             console.error("[llm-pool] " + t.id + " 换 key[" + nextIdx + "] 后成功");
-            r = r2;
-          } else if (r2.dailyQuotaExhausted || r2.rateLimited) {
-            console.error("[llm-pool] " + t.id + " 换 key[" + nextIdx + "] 仍不可用");
-            r = r2;
-          } else {
-            r = r2;
+            break;
           }
+          if (r2.dailyQuotaExhausted) {
+            t.quotaKeys.add(nextIdx);
+            console.error("[llm-pool] " + t.id + " 换 key[" + nextIdx + "] 额度耗尽，继续换");
+            continue;
+          }
+          sawNonQuotaFailure = true;
+          console.error("[llm-pool] " + t.id + " 换 key[" + nextIdx + "] 仍不可用");
         } catch (e) {
+          sawNonQuotaFailure = true;
           console.error("[llm-pool] " + t.id + " 换 key 重试异常: " + e);
         }
+      }
+      // 只有所有 key 都额度耗尽才拉黑整个目标；有 key 只是限流则按限流处理
+      if (r && r.dailyQuotaExhausted && (sawNonQuotaFailure || t.quotaKeys.size < t.keys.length)) {
+        r = { ...r, dailyQuotaExhausted: false, rateLimited: true };
+      }
+      if (r && !r.ok) {
+        const goodIdx = t.keys.findIndex((_, i) => !t.quotaKeys.has(i));
+        if (goodIdx >= 0) { t.keyIndex = goodIdx; t.key = t.keys[goodIdx]; }
       }
     }
 
@@ -1382,7 +1495,7 @@ async function handleChat(req, res) {
       const _t0 = Date.now();
       let _r;
       try {
-        _r = await tryOne(t, bodyObj, AbortSignal.any([controller.signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]));
+        _r = await tryOne(t, bodyObj, AbortSignal.any([controller.signal, AbortSignal.timeout(_timeoutFor(t))]));
       } catch (e) {
         _r = { ok: false, rateLimited: false, status: 0, detail: "transport: " + String(e) };
       }
@@ -1400,6 +1513,7 @@ async function handleChat(req, res) {
         t.okCount += 1; t.failCount = 0; t.timeoutStreak = 0; t.cooldownUntil = 0;
         const _out = _r.payload;
         _out._llm_target = t.id;
+        if (wantStream) { sendStreamResponse(res, _out); return; }
         sendJson(res, 200, _out);
         return;
       }

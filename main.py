@@ -1738,13 +1738,10 @@ class ShimConnector(Star):
             conf = self.context.astrbot_config_mgr.default_conf
             if conf is None:
                 return False
-            model = (
-                self._agent_sec(conf) or conf.setdefault(
-                    "agent" if "agent" in conf else "agent_runner", {}
-                )
-                .setdefault("config", {})
-                .setdefault("model", {})
+            agent_sec = self._agent_sec(conf) or conf.setdefault(
+                "agent" if "agent" in conf else "agent_runner", {}
             )
+            model = agent_sec.setdefault("config", {}).setdefault("model", {})
             model["fallback_provider_ids"] = list(ids)
             conf.save_config()
             return True
@@ -2871,7 +2868,7 @@ class ShimConnector(Star):
             try:
                 async with aiohttp.ClientSession() as session:
                     async with session.get(
-                        f"http://127.0.0.1:{port}/v3/models",
+                        f"http://127.0.0.1:{port}/v3/models" + ("?force=1" if name == "workbuddy" else ""),
                         headers={"Authorization": f"Bearer {token}"},
                         timeout=aiohttp.ClientTimeout(total=120),
                     ) as resp:

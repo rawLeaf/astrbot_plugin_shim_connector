@@ -7,6 +7,28 @@
 
 ---
 
+## [1.7.14] — 2026-12-31
+
+### 安全：Trae 网关核实 + 图片上传地址校验
+
+- 核实 `mchost.guru` 为 Trae CN 官方 API 网关（官方客户端 `product.json` 的 `bootConfig.agent/remote/ckg/cue/hub` 同款，DNS 为字节跳动 `bytedns3.com`）；`api.trae.cn` 只承载 OAuth/账号/用量，实测聊天与 agent-v3 路径返回 404，因此保留官方网关并支持 `TRAE_CN_CHAT_BASE` / `TRAE_CN_AGENT_V3_ORIGIN` 覆盖
+- `trae-agent-v3.mjs` 图片上传：`store_uri` / `upload_hosts` 仅允许官方 Trae/ByteDance/TOS 域名，强制 HTTPS、拒绝携带用户信息或非 443 端口；PUT / 元数据 / commit / create_agent_task 请求禁止 HTTP 重定向，防止凭据或图片被带到任意主机
+- `trae-shim.mjs` 聊天请求禁止 HTTP 重定向；更新网关来源注释
+- 移除 `trae-agent-v3.mjs` 中写死的本机安装路径，改为环境变量 `TRAE_CN_PRODUCT_JSON` / `TRAE_CN_APP_DIR` 与通用安装目录候选；`appVersion` 找不到 `product.json` 时回退官方默认版本
+- `README.md` 安全审计说明修正：明确列出 Trae 官方网关与 `mchost.guru` 来源，不再声称只有 `api.trae.cn`
+
+### 同步部署版 12-27 ~ 12-31 改动
+
+- `main.py`：修复 `_write_main_chain_fallback()` 将 `fallback_provider_ids` 写到 `agent.config.model` 正确层级；`_api_refresh_models` 对 workbuddy 传 `?force=1` 绕过 10 分钟名册缓存
+- `pages/本机模型接入/`：新增「刷新官方名册」流程（120s 超时、同步 provider 后重载列表），顶部刷新按钮在模型页同步触发
+- `workbuddy-shim.mjs`：解析 `/v3/config` 限时 0 折促销（`validFrom/validUntil` + 上海时区 `daily` 时段），`/v1/models` 与 `/v3/models` 返回 `cost:0`、`free:true`、`discounted`、`originalCost` 和促销标签
+- `llm-pool-shim.mjs`：`howtofix/*` 强制流式并聚合 OpenAI SSE delta、超时放宽到 45s、最后兜底支持流式响应；`dots/*` 关闭深度思考（`enable_thinking=false`）；多 key 轮询记录额度耗尽 key，只有全部 key 耗尽才拉黑目标
+- `trae-shim.mjs`：`aggregateSse()` 按帧分别累积 `response` / `reasoning_content` / `tool_calls`，修复 agent-v3 拆帧导致正文为空
+- `trae-agent-v3.mjs`：设备号优先取 `iCubeAuthInfo://icube-dc:` 数字后缀，其次 `telemetry.devDeviceId`、最后 `sha256(machineId)`；`appVersion` 优先读取 `product.json`
+- 文档脱敏：清理 1.7.13 日志条目中的本机路径；私有适配层 `shims/_private-adapters.mjs` 继续只在本地、不进入仓库
+
+---
+
 ## [1.7.13] — 2026-12-28
 
 ### 修复：运行时数据持久化迁到 plugin_data（市场评审整改）
@@ -14,7 +36,7 @@
 - 五个 shim 的耗费、健康分、模型探测结果、被拒请求、黑名单等运行时文件，统一改存 `<data>/plugin_data/astrbot_plugin_shim_connector/`
 - `main.py` 启动 shim 时注入 `WB_COST_FILE` / `WB_DISCOVERED_FILE` / `TRAE_COST_FILE` / `QODER_COST_FILE` / `VISION_COST_FILE` / `VISION_HEALTH_FILE` / `LLM_POOL_COST_FILE` / `LLM_POOL_HEALTH_FILE` / `LLM_POOL_REJECT_LOG` / `LLM_POOL_BLACKLIST_FILE` / `LLM_POOL_EVER_FILE` / `LLM_POOL_REQUEST_LOG`
 - 新增 `shims/_runtime-data.mjs`：独立运行时也默认解析到 plugin_data，不再写回插件安装目录
-- 移除 `llm-pool-shim.mjs` 里写死的模型请求日志路径 `<本地模型请求日志路径>`，统一走 `LLM_POOL_REQUEST_LOG`
+- 移除 `llm-pool-shim.mjs` 里写死的本机模型请求日志路径，统一走 `LLM_POOL_REQUEST_LOG`
 - 启动时一次性迁移旧位置文件（目标更新时不覆盖）
 - 旧 vault / 测试数据 / 运行时备份移出安装目录（移到 `plugin_data/.../legacy-backups/`，不删除）
 

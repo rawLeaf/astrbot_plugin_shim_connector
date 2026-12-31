@@ -1307,6 +1307,38 @@ async function fetchRoster(cred, force = false) {
   return rosterCache;
 }
 
+/**
+ * 当前生效的 0 折（限时免费）促销。只认带 validFrom/validUntil 的活动；
+ * schedule.daily 用 Asia/Shanghai 判断（没有 daily 则视为全天有效）。
+ */
+function activeZeroCostPromotion(roster, id, nowMs = Date.now()) {
+  const promos = roster && Array.isArray(roster.promotions) ? roster.promotions : [];
+  for (const p of promos) {
+    if (!p || p.enabled === false || p.kind !== "discount") continue;
+    if (!Array.isArray(p.modelIds) || !p.modelIds.includes(id)) continue;
+    if (!p.discount || Number(p.discount.factor) !== 0) continue;
+    const sch = p.schedule || {};
+    if (sch.validFrom && nowMs < Date.parse(sch.validFrom)) continue;
+    if (sch.validUntil && nowMs >= Date.parse(sch.validUntil)) continue;
+    if (Array.isArray(sch.daily) && sch.daily.length > 0) {
+      try {
+        const fmt = new Intl.DateTimeFormat("en-GB", { timeZone: sch.timezone || "Asia/Shanghai", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+        const parts = Object.fromEntries(fmt.formatToParts(new Date(nowMs)).map((x) => [x.type, x.value]));
+        const cur = Number(parts.hour) * 60 + Number(parts.minute);
+        const toMin = (s) => { const [h, m] = String(s).split(":").map(Number); return (h || 0) * 60 + (m || 0); };
+        const ok = sch.daily.some((w) => {
+          if (!w || !w.start || !w.end) return false;
+          const a = toMin(w.start), b = toMin(w.end);
+          return a <= b ? (cur >= a && cur < b) : (cur >= a || cur < b);
+        });
+        if (!ok) continue;
+      } catch { /* 解析失败就按有效处理 */ }
+    }
+    return p;
+  }
+  return null;
+}
+
 // ── 模型探测（「刷新模型」）──────────────────────────────────
 
 /**
@@ -2768,17 +2800,23 @@ const server = createServer((req, res) => {
         const meta = new Map(MODEL_CATALOG.map((m) => [m.id, m]));
         let models = roster.models.map((id) => {
           const m = meta.get(id);
+          const promo = activeZeroCostPromotion(roster, id);
+          const baseCost = m ? m.cost : null;
+          const promoNote = promo ? (promo.badge?.label || "限时免费") : "";
           return {
             id,
             display: id,
-            cost: m ? m.cost : null,
-            free: m ? m.cost === 0 : null,
+            cost: promo ? 0 : baseCost,
+            free: promo ? true : (m ? m.cost === 0 : null),
             latencyMs: m ? m.lat : null,
-            note: m ? m.note : "",
+            note: promo
+              ? ((m && m.note ? m.note + " · " : "") + promoNote)
+              : (m ? m.note : ""),
             // 是否实测过（有 cost 就说明进过 MODEL_CATALOG）
             verified: m !== undefined,
             // 免费模型立即可用；付费模型也返回，由上层决定是否启用
             selectable: true,
+            ...(promo ? { discounted: true, originalCost: (baseCost !== null && baseCost > 0) ? baseCost : null } : {}),
           };
         });
 
@@ -2939,15 +2977,21 @@ const server = createServer((req, res) => {
         count: list.length,
         data: list.map((id) => {
           const m = meta.get(id);
+          const promo = roster ? activeZeroCostPromotion(roster, id) : null;
+          const baseCost = m ? m.cost : null;
+          const promoNote = promo ? (promo.badge?.label || "限时免费") : "";
           return {
             id,
             object: "model",
             created: 0,
             owned_by: "workbuddy",
-            note: m ? m.note : "",
-            cost: m ? m.cost : null,
-            free: m ? m.cost === 0 : null,
+            note: promo
+              ? ((m && m.note ? m.note + " · " : "") + promoNote)
+              : (m ? m.note : ""),
+            cost: promo ? 0 : baseCost,
+            free: promo ? true : (m ? m.cost === 0 : null),
             latencyMs: m ? m.lat : null,
+            ...(promo ? { discounted: true, originalCost: (baseCost !== null && baseCost > 0) ? baseCost : null } : {}),
           };
         }),
       });

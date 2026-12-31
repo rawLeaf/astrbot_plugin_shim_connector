@@ -177,7 +177,13 @@ function regionOfCredential(credential) { return credential?.edition === "sg" ? 
 * adaptation; the upstream copyright and MIT notice are reproduced in
 * THIRD_PARTY_NOTICES.md.
 */
-const TRAE_AGENT_V3_ORIGIN = "https://api5-normal.mchost.guru";
+// Trae CN 官方 API 网关（不是第三方代理）：
+//   - 官方客户端 product.json 的 bootConfig 里，Trae CN 的 agent/remote/ckg/cue/hub 均指向
+//     https://trae-api-cn.mchost.guru（DNS 为 bytedns3.com，字节跳动 CDN）。
+//   - agent-v3 的 create_agent_task 使用同一官方网关的 api5-normal 节点；api.trae.cn 实测
+//     对 /api/ide/... 与 /api/agent/v3/... 返回 404，只承载 OAuth/账号/用量接口。
+// 允许本地环境变量覆盖，便于官方网关轮换；默认保持官方网关。
+const TRAE_AGENT_V3_ORIGIN = (process.env.TRAE_CN_AGENT_V3_ORIGIN || "https://api5-normal.mchost.guru").replace(/\/+$/, "");
 const TRAE_AGENT_V3_UPLOAD_URL_PATH = "/api/ide/v1/get_resource_upload_url";
 const TRAE_AGENT_V3_UPLOAD_COMMIT_PATH = "/api/ide/v1/commit_resource_upload_result";
 /**
@@ -436,6 +442,28 @@ function overrideResourceId(value) {
 	}
 	return "";
 }
+const TRAE_UPLOAD_HOST_SUFFIXES = [
+  "mchost.guru", "trae.cn", "trae.com.cn", "trae.ai", "traeapi.us",
+  "bytedance.net", "bytedance.com", "byted.org", "byteintl.net", "tiktok-row.net",
+  "byteimg.com", "bytedanceapi.com", "volces.com", "volcengine.com", "volcengineapi.com",
+  "zijieapi.com", "mcdemo.show",
+];
+function isOfficialTraeUploadHost(hostname) {
+  const host = String(hostname || "").toLowerCase().replace(/\.$/, "");
+  return host !== "" && TRAE_UPLOAD_HOST_SUFFIXES.some((suffix) => host === suffix || host.endsWith("." + suffix));
+}
+function ensureOfficialUploadUrl(rawUrl) {
+  let url;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    throw new AgentV3ImageError("invalid image upload URL", 502);
+  }
+  if (url.protocol !== "https:" || url.username || url.password || (url.port && url.port !== "443") || !isOfficialTraeUploadHost(url.hostname)) {
+    throw new AgentV3ImageError("image upload host is not an official Trae/ByteDance domain: " + (url.hostname || "unknown"), 502);
+  }
+  return url.toString();
+}
 async function uploadAgentV3Image(client, credential, identity, image, signal) {
 	const bytes = image.bytes;
 	const mime = image.mime;
@@ -464,6 +492,7 @@ async function uploadAgentV3Image(client, credential, identity, image, signal) {
 			targets: [filename],
 			biz_type: "image"
 		}),
+		redirect: "error",
 		signal: signal ?? AbortSignal.timeout(6e4)
 	});
 	if (!metaResponse.ok) throw imageHttpError("image upload URL request failed", metaResponse.status, (await metaResponse.text()).slice(0, 300));
@@ -475,10 +504,12 @@ async function uploadAgentV3Image(client, credential, identity, image, signal) {
 	const override = asString(store["override_resource_id"] ?? store["overrideResourceId"]).trim() || overrideResourceId(info);
 	if (storeUri === "") throw new AgentV3ImageError("image upload URL response has no store_uri");
 	let putUrl = storeUri;
-	if (!/^https?:\/\//iu.test(putUrl)) {
+	if (/^[a-z][a-z0-9+.-]*:/iu.test(putUrl) || putUrl.startsWith("//")) {
+		putUrl = ensureOfficialUploadUrl(putUrl);
+	} else {
 		const host = firstUploadHost(info["upload_hosts"] ?? info["uploadHosts"]);
 		if (host === "") throw new AgentV3ImageError("image upload URL response has no upload_hosts");
-		putUrl = `${(host.includes("://") ? host : `https://${host}`).replace(/\/+$/, "")}/${storeUri.replace(/^\/+/, "")}`;
+		putUrl = ensureOfficialUploadUrl(`${(host.includes("://") ? host : `https://${host}`).replace(/\/+$/, "")}/${storeUri.replace(/^\/+/, "")}`);
 	}
 	const putResponse = await client.fetchImpl(putUrl, {
 		method: "PUT",
@@ -488,6 +519,7 @@ async function uploadAgentV3Image(client, credential, identity, image, signal) {
 			"Content-Type": mime
 		},
 		body: Uint8Array.from(bytes).buffer,
+		redirect: "error",
 		signal: signal ?? AbortSignal.timeout(6e4)
 	});
 	if (!putResponse.ok) throw imageHttpError("image upload failed", putResponse.status, (await putResponse.text()).slice(0, 300));
@@ -503,6 +535,7 @@ async function uploadAgentV3Image(client, credential, identity, image, signal) {
 				session_key: sessionKey,
 				biz_type: "image"
 			}),
+			redirect: "error",
 			signal: signal ?? AbortSignal.timeout(6e4)
 		});
 		if (commit.ok) imageId = overrideResourceId(await commit.json()) || imageId;
@@ -1537,6 +1570,7 @@ async function runTraeAgentV3Chat(client, bodyJson, signal, requestedModel) {
 			method: "POST",
 			headers,
 			body: encrypted.body,
+			redirect: "error",
 			signal: signal ?? AbortSignal.timeout(18e4)
 		});
 	} catch (error) {
@@ -1580,15 +1614,49 @@ export async function readTraeCnIdentity() {
   const appRoot = dirname(dirname(dirname(storagePath)));
   const machineFile = (await readFile(join(appRoot, "machineid"), "utf8").catch(() => "")).trim();
   const machineId = storage["telemetry.machineId"] || machineFile || "";
-  const deviceId = storage["telemetry.devDeviceId"] || "";
+  // 2026-12-27：与 dsh-connect-trae 4.20.5 对齐 —— 设备号优先取 iCubeAuthInfo://icube-dc:<digits>
+  // 的单个数字后缀（插件 canonicalDeviceCenterEntry 规则），其次 telemetry.devDeviceId，最后 sha256(machineId)。
+  // 用 telemetry.devDeviceId 会被上游按 4011 access_rejected [U002] 软限流（实测换回数字 dc 后缀即成功）。
+  const dcPrefix = "iCubeAuthInfo://icube-dc:";
+  const dcEntries = Object.keys(storage)
+    .filter((k) => k.startsWith(dcPrefix))
+    .map((k) => ({ key: k, suffix: k.slice(dcPrefix.length) }))
+    .filter((e) => e.suffix !== "");
+  const numericDc = dcEntries.filter((e) => /^\d+$/.test(e.suffix));
+  let deviceId = "";
+  if (numericDc.length === 1) deviceId = numericDc[0].suffix;
+  else if (dcEntries.length === 1) deviceId = dcEntries[0].suffix;
+  if (!deviceId) deviceId = storage["telemetry.devDeviceId"] || "";
+  if (!deviceId && machineId) deviceId = createHash("sha256").update(String(machineId)).digest("hex").slice(0, 32);
   if (!machineId || !deviceId) throw new Error("Trae CN identity not found");
+  // appVersion：优先安装目录 resources/app/product.json（同 DSH 插件），找不到时用官方默认版本
+  let appVersion = "";
+  const appDirEnv = process.env.TRAE_CN_APP_DIR || "";
+  const localApp = process.env.LOCALAPPDATA || "";
+  const pf = process.env.ProgramFiles || "";
+  const pf86 = process.env["ProgramFiles(x86)"] || "";
+  for (const p of [
+    process.env.TRAE_CN_PRODUCT_JSON,
+    join(appRoot, "resources", "app", "product.json"),
+    appDirEnv ? join(appDirEnv, "resources", "app", "product.json") : "",
+    localApp ? join(localApp, "Programs", "Trae CN", "resources", "app", "product.json") : "",
+    pf ? join(pf, "Trae CN", "resources", "app", "product.json") : "",
+    pf86 ? join(pf86, "Trae CN", "resources", "app", "product.json") : "",
+  ].filter(Boolean)) {
+    const txt = await readFile(p, "utf8").catch(() => "");
+    if (!txt) continue;
+    try { const v = JSON.parse(txt).appVersion; if (v) { appVersion = String(v); break; } } catch { /* ignore */ }
+  }
+  if (!appVersion) appVersion = TRAE_AGENT_V3_FALLBACK_VERSION;
+  const buildVersion = String(storage["iCubeLastVersion"] || "20261124");
   return { edition: "cn", machineId, deviceId,
-    appVersion: storage["iCubeLastVersion"] || "3.4.44",
-    buildVersion: String(storage["iCubeLastVersionCode"] || "20261124"),
+    appVersion,
+    buildVersion,
     deviceCpu: cpus()[0]?.model.split(" ")[0],
     osVersion: "Windows " + release(),
     platform: "win32" };
 }
+
 /**
  * High-level helper for AstrBot trae-shim:
  * takes an OpenAI chat payload, runs agent-v3 encrypted create_agent_task,
@@ -1602,6 +1670,7 @@ export async function agentV3ChatToSseText(payload, credential, identity, signal
   const headers = buildAgentV3Headers(credential, identity, enc.pin, enc.requestedAt);
   const response = await fetch(TRAE_AGENT_V3_ORIGIN + TRAE_CN_AGENT_TASK_PATH, {
     method: "POST", headers, body: enc.body,
+    redirect: "error",
     signal: signal ?? AbortSignal.timeout(180000),
   });
   if (!response.ok) {

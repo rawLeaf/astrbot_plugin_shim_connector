@@ -408,7 +408,10 @@ function buildCostResponse() {
 const PORT = Number(process.env.TRAE_SHIM_PORT ?? 8788);
 const TOKEN = process.env.TRAE_SHIM_TOKEN ?? "sk-trae-local";
 const HOST = "127.0.0.1";
-const CHAT_BASE = "https://trae-api-cn.mchost.guru";
+// Trae CN 官方 API 网关（官方客户端 product.json 的 bootConfig.agent/remote/ckg/cue/hub 同款；
+// DNS 为 bytedns3.com，字节跳动 CDN）。api.trae.cn 只承载 OAuth/账号/用量接口，
+// 实测 /api/ide/... 与 /api/agent/v3/... 在该域名返回 404。
+const CHAT_BASE = (process.env.TRAE_CN_CHAT_BASE || "https://trae-api-cn.mchost.guru").replace(/\/+$/, "");
 const CHAT_PATH = "/api/agent/v3/llm_utils_chat";
 /**
  * Trae 客户端的**公开应用标识**，写死在客户端本体里，所有用户完全相同。
@@ -995,8 +998,11 @@ function aggregateSse(text, model) {
     }
 
     // --- Trae 原生：{response, reasoning_content, tool_calls} ---
-    if (typeof chunk.response === "string" && "reasoning_content" in chunk) {
-      content += chunk.response;
+    // 2026-12-27：agent-v3 会把 reasoning_content 与 response 拆成不同帧（有的帧只有
+    // reasoning_content，有的帧只有 response）；旧判断要求两者同帧，导致 response 全被丢弃，
+    // 最终返回空内容。这里按字段分别累积。
+    if (typeof chunk.response === "string" || typeof chunk.reasoning_content === "string" || Array.isArray(chunk.tool_calls)) {
+      if (typeof chunk.response === "string") content += chunk.response;
       if (typeof chunk.reasoning_content === "string") reasoning += chunk.reasoning_content;
       if (Array.isArray(chunk.tool_calls)) {
         for (const tc of chunk.tool_calls) {
@@ -1129,6 +1135,7 @@ async function handleChat(req, res) {
           method: "POST",
           headers: buildHeaders(usedCred),
           body,
+          redirect: "error",
           signal,
         });
       }
@@ -1437,6 +1444,7 @@ const server = createServer((req, res) => {
           method: "POST",
           headers: buildHeaders(cred),
           body: rawBody,
+          redirect: "error",
           signal: AbortSignal.timeout(45000),
         });
         latencyMs = Date.now() - started;
